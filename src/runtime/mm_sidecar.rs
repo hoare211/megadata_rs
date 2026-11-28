@@ -1,6 +1,7 @@
 //! 多模态 sidecar 读取核心（P1-T4，格式冻结基线 v1）。
 //!
-//! 字节布局契约以 `builder::sidecar` 的写入实现 + `tests/test_mm_p1_sidecar.py` 的手工拼装为准。
+//! 格式契约由 manifest schema 与读取端校验共同定义；
+//! 公开使用说明见 `docs/guide/使用指南.md` §4.10。
 //! 本模块只做**寻址 + 结构校验 + 字节读取**；错误语义 = fail-fast
 //! （缺失/长度不符/越界/未知 flags → 带上下文的 io::Error，**不静默返回空图**）。
 //!
@@ -626,8 +627,6 @@ mod tests {
 
     /// P3b：`read_batch_videos` 定宽寻址 + 字段 roundtrip + 守恒
     /// （Σ vid_cnt == rec 数；Σ len == blob 长度）。
-    // chunks_exact 保持：`as_chunks` 需 Rust 1.88，本 crate 的 MSRV 是 1.85。
-    #[allow(clippy::chunks_exact_to_as_chunks)]
     #[test]
     fn test_read_batch_videos_roundtrip_and_conservation() {
         let dir = tmp_dir("vid");
@@ -674,7 +673,7 @@ mod tests {
         assert_eq!(total_len, blob_len);
         let cu = std::fs::read(dir.join("s.mm_cu")).unwrap();
         let vid_sum: u32 = cu
-            .chunks_exact(MM_CU_BATCH_SIZE)
+            .chunks(MM_CU_BATCH_SIZE)
             .map(|c| u32::from_le_bytes(c[12..16].try_into().unwrap()))
             .sum();
         assert_eq!(vid_sum, 2);

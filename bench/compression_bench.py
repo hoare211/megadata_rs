@@ -2,14 +2,15 @@
 """
 zstd 压缩 benchmark：决定 PT 裸流（Zstd-MDS）压缩默认值。
 
-落地前必须用真实训练语料 benchmark，不要预设 30-50%。本脚本用
+设计文档（借鉴streaming设计.md §2.1② / 附录A）的要求：
+「落地前必须用真实训练语料 benchmark，不要预设 30-50%」。本脚本用
 **真实训练语料 + 真实 tokenizer 的预分词 token 流**测量：
 
-数据源（优先级递减）：
-1. 真实语料（可选）：Megatron-core 格式 idx/bin（int32/int16/int64 LE），
-   由 `--corpus-bin/--corpus-idx` 或环境变量 `MEGADATA_BENCH_CORPUS_BIN/IDX` 指定；
+数据源（优先级递减，均可通过环境变量覆盖）：
+1. WUDAO_BIN/WUDAO_IDX：Megatron-core 格式的 wudao 真实中文网页语料，
+   已用 Qwen BPE（151k 词表）预分词（int32 LE）——"真实语料 + 真实 tokenizer"；
 2. 合成对照：均匀随机 / Zipf(1.07) 的 151k 词表 token 流，
-   用于校验脚本与最坏情况上界。
+   复现设计文档附录 A 的口径，用于校验脚本与最坏情况上界。
 
 测量维度（模拟 Zstd-MDS 的 per-batch 独立 frame 设计）：
 - 压缩率（compressed / original）
@@ -22,7 +23,6 @@ zstd 压缩 benchmark：决定 PT 裸流（Zstd-MDS）压缩默认值。
     python bench/compression_bench.py [--tokens 4000000] [--batch-size 8] [--seq-len 2048]
 """
 import argparse
-import os
 import struct
 import sys
 import time
@@ -36,16 +36,16 @@ except ImportError:
     sys.exit("缺少 zstandard 包：uv pip install zstandard")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CORPUS_BIN = Path(os.environ.get("MEGADATA_BENCH_CORPUS_BIN", ""))
-CORPUS_IDX = Path(os.environ.get("MEGADATA_BENCH_CORPUS_IDX", ""))
+WUDAO_BIN = Path("/home/hoare/projects/qwen-datasets/wudao_qwenbpe_text_document.bin")
+WUDAO_IDX = Path("/home/hoare/projects/qwen-datasets/wudao_qwenbpe_text_document.idx")
 
 QWEN_VOCAB = 151_936  # Qwen2 tokenizer vocab_size
 LEVELS = [1, 3, 7, 12, 19]
 
 
-def load_corpus_tokens() -> np.ndarray:
+def load_wudao_tokens() -> np.ndarray:
     """读 Megatron-core 格式 idx/bin，返回全部 token（int32 → int32 原样）。"""
-    with open(CORPUS_IDX, "rb") as f:
+    with open(WUDAO_IDX, "rb") as f:
         assert f.read(9) == b"MMIDIDX\x00\x00", "不是 Megatron idx 格式"
         (version,) = struct.unpack("<Q", f.read(8))
         assert version == 1
@@ -54,10 +54,11 @@ def load_corpus_tokens() -> np.ndarray:
         (seq_count,) = struct.unpack("<Q", f.read(8))
         (doc_count,) = struct.unpack("<Q", f.read(8))
         lengths = np.frombuffer(f.read(4 * seq_count), dtype=np.int32)
-    tokens = np.memmap(CORPUS_BIN, dtype=dtype, mode="r")
+    tokens = np.memmap(WUDAO_BIN, dtype=dtype, mode="r")
     n = int(lengths.sum())
     assert n <= len(tokens), f"idx 声称 {n} tokens > bin 实际 {len(tokens)}"
-    print(f"[corpus] {seq_count} 序列 / {n:,} tokens / dtype={np.dtype(dtype).name}")
+    print(f"[wudao] {seq_count} 序列 / {n:,} tokens / dtype={np.dtype(dtype).name} "
+          f"(Qwen BPE 151k 词表真实网页语料)")
     return np.asarray(tokens[:n], dtype=np.int32)
 
 
@@ -153,26 +154,18 @@ def main():
     ap.add_argument("--tokens", type=int, default=4_000_000, help="每种数据集使用的 token 数")
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--seq-len", type=int, default=2048)
-    ap.add_argument("--corpus-bin", default=os.environ.get("MEGADATA_BENCH_CORPUS_BIN", ""),
-                    help="可选：Megatron-core 格式 .bin（真实语料 token 流）")
-    ap.add_argument("--corpus-idx", default=os.environ.get("MEGADATA_BENCH_CORPUS_IDX", ""),
-                    help="可选：与 --corpus-bin 配对的 .idx")
     args = ap.parse_args()
-
-    global CORPUS_BIN, CORPUS_IDX
-    CORPUS_BIN = Path(args.corpus_bin) if args.corpus_bin else CORPUS_BIN
-    CORPUS_IDX = Path(args.corpus_idx) if args.corpus_idx else CORPUS_IDX
 
     print(f"# zstd 压缩 benchmark（batch_size={args.batch_size}, seq_len={args.seq_len}, "
           f"per-batch frame 设计 = Zstd-MDS）")
 
-    if CORPUS_BIN.exists() and CORPUS_IDX.exists():
-        tokens = load_corpus_tokens()
+    if WUDAO_BIN.exists() and WUDAO_IDX.exists():
+        tokens = load_wudao_tokens()
         have = min(len(tokens), args.tokens)
         batches = chunk_batches(np.asarray(tokens[:have]), args.batch_size, args.seq_len)
-        bench_dataset("真实语料（预分词 token 流）", batches)
+        bench_dataset("真实语料：wudao 中文网页（Qwen BPE 151k 词表预分词）", batches)
     else:
-        print("\n[跳过真实语料：未提供 --corpus-bin/--corpus-idx（或文件不存在）]")
+        print(f"\n[跳过 wudao 真实语料：未找到 {WUDAO_BIN}]")
 
     for kind in ("uniform", "zipf"):
         tokens = synthesize_tokens(args.tokens, kind)

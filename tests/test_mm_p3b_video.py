@@ -33,6 +33,50 @@ from megadata import BuildConfig, DataBuilder
 from megadata.engine import RustStreamReader, read_video_blob, _safe_from_dlpack
 from megadata.modality_adapter import make_vlm_encode_callback
 
+def _sample_ref(pid=None):
+    return {"v": 1, "dataset": "d" * 64, "index": "/tmp/index.json",
+            "shard": "shard_00000.bin", "generation": "g" * 64, "blob_len": 4,
+            "pid": os.getpid() if pid is None else pid}
+
+
+def test_video_pin_serializes_as_lazy_reference():
+    """A6：带引用头的 pin 可跨进程序列化（反序列化后不再持有本地 pin）。"""
+    import pickle
+    from megadata.engine import _VideoPinGuard
+
+    pin = object()
+    ref = _sample_ref()
+    guard = _VideoPinGuard(pin, ref)
+    restored = pickle.loads(pickle.dumps({"_video_pin": guard}))["_video_pin"]
+    assert restored._pin is None, "接收进程不应持有产生进程的 pin"
+    assert restored._ref == ref
+    assert guard._pin is pin, "本进程内的 pin 必须保留"
+
+
+def test_video_pin_without_reference_still_rejects_serialization():
+    """旧生产者（无引用头）仍显式拒绝序列化，不静默降级。"""
+    import pickle
+    from megadata.engine import _VideoPinGuard
+
+    with pytest.raises(TypeError, match="process-local"):
+        pickle.dumps({"_video_pin": _VideoPinGuard(object())})
+
+
+def test_video_reference_survives_worker_conversion(monkeypatch):
+    """A6：worker 内转换不再直接报错，而是携带引用头等待接收进程解析。"""
+    import megadata.engine as engine
+
+    monkeypatch.setattr(engine, "_detect_workers", lambda: (2, 0))
+    ref = _sample_ref(pid=999999)
+    raw = {"input_ids": torch.zeros((1, 4), dtype=torch.int32),
+           "videos": [{"blob_ref": (1, 0, 4), "video_ref": ref}],
+           "_video_ref": ref, "_video_pin": object()}
+    batch = engine._convert_raw_batch(raw)
+    assert batch["videos"][0]["video_ref"] == ref
+    assert batch["_video_ref"] == ref
+    assert batch["_video_pin"]._ref == ref
+
+
 IMG_BASE = 32000
 IMG_RANGE = (IMG_BASE, IMG_BASE + 100, "image")
 VID_BASE = 34000
@@ -347,6 +391,57 @@ def test_ondemand_limit_single_clip_warn_and_proceed(tmp_path):
     assert blob.numel() == 64 * 1024
 
 
+_BUDGET_CHILD = r"""
+import sys
+from megadata import MixBatchStream
+from megadata.engine import RustStreamReader, read_video_blob
+from megadata._rust import set_video_ondemand_bytes_limit
+
+index, mode = sys.argv[1:]
+set_video_ondemand_bytes_limit(1)
+if mode == "reader_zero":
+    reader = RustStreamReader(index, 1, 512, 1, 0, 42, video_ondemand_bytes_limit=0)
+elif mode == "reader_explicit":
+    set_video_ondemand_bytes_limit(0)
+    reader = RustStreamReader(index, 1, 512, 1, 0, 42, video_ondemand_bytes_limit=1)
+elif mode == "reader_none":
+    reader = RustStreamReader(index, 1, 512, 1, 0, 42, video_ondemand_bytes_limit=None)
+else:
+    reader = RustStreamReader(index, 1, 512, 1, 0, 42)
+batch = reader.next_batch_capsules()
+assert batch is not None
+mixer = MixBatchStream([{"path": index, "weight": 1.0}], steps_per_epoch=1)
+assert next(iter(mixer)) is not None
+if mode == "setter_last":
+    set_video_ondemand_bytes_limit(0)
+assert read_video_blob(batch["videos"][0]).numel() == 64 * 1024
+print("budget read completed")
+"""
+
+
+@pytest.mark.parametrize("mode,expected_warning", [
+    ("reader_default", True),
+    ("reader_none", True),
+    ("reader_explicit", True),
+    ("reader_zero", False),
+    ("setter_last", False),
+])
+def test_ondemand_budget_survives_mixer_in_isolated_process(tmp_path, mode, expected_warning):
+    import subprocess
+    import sys
+
+    jsonl = write_jsonl(tmp_path / "v.jsonl", [video_row(ts=0.0, dur=2.0, payload_len=64 * 1024)])
+    out = tmp_path / "budget"
+    build_video(video_cfg(jsonl, out, bs=1, msl=512, msl_visual=512), msl=512)
+    proc = subprocess.run(
+        [sys.executable, "-c", _BUDGET_CHILD, str(out / "index.json"), mode],
+        capture_output=True, text=True, timeout=180,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "budget read completed" in proc.stdout
+    assert ("single video clip on-demand read" in proc.stdout + proc.stderr) == expected_warning
+
+
 # ============================================================
 # 兼容：无 video 的数据集不产 col_vid_* 文件、不写 vid schema key
 # ============================================================
@@ -401,3 +496,169 @@ def test_p1_2_multishard_delayed_video_blob_read(tmp_path):
     blob = read_video_blob(first["videos"][0])
     assert blob.numpy().tobytes() == make_video_payload(512), (
         "P1-2: 已交付 batch 的 video blob 在预取跨 shard 后必须仍可读")
+
+
+# ============================================================
+# A6：跨进程视频引用协议
+# ============================================================
+_A6_CHILD_READ = r'''
+import hashlib, pickle, sys
+from megadata.engine import read_video_blob
+with open(sys.argv[1], "rb") as f:
+    batch = pickle.load(f)
+t = read_video_blob(batch["video"])
+print(hashlib.sha256(t.numpy().tobytes()).hexdigest())
+'''
+
+
+def _a6_dataset(tmp_path, *, name="a6", rows=2, bs=1, batches_per_shard=None):
+    payload_rows = [video_row(ts=float(i), dur=1.0) for i in range(rows)]
+    jsonl = write_jsonl(tmp_path / f"{name}.jsonl", payload_rows)
+    out = tmp_path / f"out_{name}"
+    kw = {"batches_per_shard": batches_per_shard} if batches_per_shard else {}
+    build_video(video_cfg(jsonl, out, bs=bs, msl=512, msl_visual=512, **kw), msl=512)
+    return out
+
+
+def _a6_entry(tmp_path, *, name="a6", rows=1):
+    """取一条原始 video 条目，并把 pid 置为 -1（强制走引用路径）。"""
+    out = _a6_dataset(tmp_path, name=name, rows=rows)
+    reader = RustStreamReader(os.path.join(str(out), "index.json"), 1, 512, 1, 0, 42)
+    raw = reader.next_batch_capsules()
+    assert raw and raw.get("videos"), "数据集应产出 video 条目"
+    entry = dict(raw["videos"][0])
+    ref = dict(entry["video_ref"])
+    ref["pid"] = -1
+    entry["video_ref"] = ref
+    return out, entry
+
+
+def test_a6_reference_cross_process_read(tmp_path):
+    """A6：batch pickle 到另一个进程后，按引用头逐字节读回（不信任 store_id）。"""
+    import pickle
+    import subprocess
+    import sys
+
+    out = _a6_dataset(tmp_path)
+    reader = RustStreamReader(os.path.join(str(out), "index.json"), 1, 512, 1, 0, 42)
+    raw = reader.next_batch_capsules()
+    from megadata.engine import _convert_raw_batch
+
+    batch = _convert_raw_batch(raw)
+    entry = dict(batch["videos"][0])
+    # 产生进程的 store_id 在接收进程不存在：若误走本地路径必然失败。
+    # offset/len 必须保留（引用路径据此读区间）。
+    store_id, offset, length = entry["blob_ref"]
+    entry["blob_ref"] = (1 << 63, offset, length)
+    pkl = tmp_path / "batch.pkl"
+    pkl.write_bytes(pickle.dumps({"video": entry, "_video_pin": batch["_video_pin"]}))
+
+    proc = subprocess.run([sys.executable, "-c", _A6_CHILD_READ, str(pkl)],
+                          capture_output=True, text=True, cwd=os.getcwd(), timeout=180)
+    assert proc.returncode == 0, proc.stderr
+    got = proc.stdout.strip().splitlines()[-1]
+    assert got == hashlib.sha256(make_video_payload(512)).hexdigest(), \
+        "跨进程读回的字节必须与写入一致"
+
+
+def test_a6_reference_rejects_stale_generation(tmp_path):
+    """A6：代际不符必须报错，不得静默读旧/新版本的同名 shard。"""
+    _out, entry = _a6_entry(tmp_path, name="a6_stale")
+    entry["video_ref"]["generation"] = "0" * 64
+    with pytest.raises(OSError, match="generation"):
+        read_video_blob(entry)
+
+
+def test_a6_reference_kill_switch_is_explicit(tmp_path, monkeypatch):
+    """A6：MEGADATA_VIDEO_REF=0 时跨进程读取明确报错（单进程不受影响）。"""
+    _out, entry = _a6_entry(tmp_path, name="a6_switch")
+    monkeypatch.setenv("MEGADATA_VIDEO_REF", "0")
+    with pytest.raises(RuntimeError, match="MEGADATA_VIDEO_REF"):
+        read_video_blob(entry)
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_a6_reference_detects_tampered_blob(tmp_path, replace):
+    """同长恢复mtime的原地写入及原子替换均必须拒绝。"""
+
+    out, entry = _a6_entry(tmp_path, name="a6_tamper")
+    assert read_video_blob(entry).numpy().tobytes() == make_video_payload(512)
+
+    stem = os.path.splitext(entry["video_ref"]["shard"])[0]
+    blob_path = os.path.join(str(out), f"{stem}.col_vid_blob")
+    stamp = os.stat(blob_path)
+    with open(blob_path, "rb") as f:
+        data = bytearray(f.read())
+    data[0] ^= 0xFF
+    target = blob_path + ".replacement" if replace else blob_path
+    with open(target, "wb") as f:
+        f.write(data)
+    os.utime(target, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    if replace:
+        os.replace(target, blob_path)
+
+    with pytest.raises(OSError, match="generation"):
+        read_video_blob(entry)
+
+
+def test_a6_hot_reference_rejects_wrong_blob_length(tmp_path):
+    _out, entry = _a6_entry(tmp_path, name="a6_hot_length")
+    assert read_video_blob(entry).numel() == 512
+    entry["video_ref"]["blob_len"] += 1
+    with pytest.raises(OSError, match="blob_len"):
+        read_video_blob(entry)
+
+
+def test_a6_relative_index_survives_receiver_cwd(tmp_path, monkeypatch):
+    import pickle
+    import subprocess
+    import sys
+
+    out = _a6_dataset(tmp_path, name="a6_relative", rows=1)
+    monkeypatch.chdir(tmp_path)
+    reader = RustStreamReader(os.path.relpath(out / "index.json", tmp_path),
+                              1, 512, 1, 0, 42)
+    raw = reader.next_batch_capsules()
+    entry = dict(raw["videos"][0])
+    assert os.path.isabs(entry["video_ref"]["index"])
+    pkl = tmp_path / "relative.pkl"
+    pkl.write_bytes(pickle.dumps({"video": entry}))
+    receiver = tmp_path / "receiver"
+    receiver.mkdir()
+    proc = subprocess.run([sys.executable, "-c", _A6_CHILD_READ, str(pkl)],
+                          cwd=receiver, capture_output=True, text=True, timeout=180)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip().splitlines()[-1] == hashlib.sha256(make_video_payload(512)).hexdigest()
+
+
+@pytest.mark.parametrize("ctx", ["fork", "spawn"])
+def test_a6_dataloader_workers_read_via_reference(tmp_path, ctx):
+    """A6：fork/spawn + 多 worker 下，主进程按引用读回全部视频字节。"""
+    import multiprocessing
+
+    if ctx not in multiprocessing.get_all_start_methods():
+        pytest.skip(f"平台不支持 {ctx}")
+
+    from megadata import MegadataDataLoader, StreamingDataset
+
+    out = _a6_dataset(tmp_path, name=f"a6_{ctx}", rows=4, bs=1, batches_per_shard=1)
+    man = manifest_of(out)
+    assert len(man["shards"]) >= 2, "多 worker 用例需要多 shard"
+
+    ds = StreamingDataset(index_json_path=os.path.join(str(out), "index.json"),
+                          batch_size=1, max_seq_len=512, seed=7, shuffle=False)
+    dl = MegadataDataLoader(ds, num_workers=2, multiprocessing_context=ctx)
+    seen = 0
+    try:
+        for batch in dl:
+            for e in batch["videos"]:
+                assert e["video_ref"]["pid"] != os.getpid(), \
+                    "batch 应由 worker 产出（引用路径）"
+                blob = read_video_blob(e)
+                assert blob.numpy().tobytes() == make_video_payload(512), \
+                    f"{ctx}: worker 产出的 batch 必须能按引用逐字节读回"
+                seen += 1
+    finally:
+        dl.close()
+        ds.close()
+    assert seen == 4, f"{ctx}: 应读到 4 个 clip，实际 {seen}"

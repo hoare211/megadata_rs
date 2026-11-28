@@ -11,6 +11,26 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use url::Url;
 
+#[derive(Debug)]
+struct RemoteObjectMissing(String);
+
+impl std::fmt::Display for RemoteObjectMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RemoteObjectMissing {}
+
+pub(crate) fn is_missing_source_file(error: &std::io::Error, base: &str) -> bool {
+    let remote = base.starts_with("http") || base.starts_with("s3://") || base.starts_with("gs://");
+    error.kind() == std::io::ErrorKind::NotFound
+        && (!remote
+            || error
+                .get_ref()
+                .is_some_and(|source| source.is::<RemoteObjectMissing>()))
+}
+
 /// 下载失败重试次数（首次 + 重试）
 const DOWNLOAD_ATTEMPTS: u32 = 3;
 /// 重试退避基期：第 n 次重试前 sleep `base * 2^n + U(0, base)`（指数退避 + 抖动，
@@ -22,17 +42,67 @@ const RETRY_BACKOFF_BASE: Duration = Duration::from_millis(500);
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// P2-6：单次 body 读取超时（chunk 间停滞即失败；不限制持续但缓慢的传输总时长）。
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// A7：故障注入测试需要可配置的有界超时（默认值保持不变）。
+const HTTP_CONNECT_TIMEOUT_ENV: &str = "MEGADATA_HTTP_CONNECT_TIMEOUT_SECS";
+const HTTP_READ_TIMEOUT_ENV: &str = "MEGADATA_HTTP_READ_TIMEOUT_SECS";
 
-/// P2-6：进程级 HTTP client（连接/读取超时显式配置）。
-fn http_client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .connect_timeout(HTTP_CONNECT_TIMEOUT)
-            .read_timeout(HTTP_READ_TIMEOUT)
-            .build()
-            .expect("failed to build reqwest HTTP client with timeouts")
-    })
+/// 解析超时秒数：正整数生效；空值/0/非法值回退默认并告警（不静默接受 0，
+/// 否则 `read_timeout(0)` 会退化成"永不过期"）。
+fn parse_timeout_secs(raw: Option<&str>, default: Duration, name: &str) -> Duration {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default;
+    };
+    match raw.parse::<u64>() {
+        Ok(secs) if secs > 0 => Duration::from_secs(secs),
+        Ok(_) => {
+            tracing::warn!("{name}={raw} is not a positive integer; using default {default:?}");
+            default
+        }
+        Err(_) => {
+            tracing::warn!("{name}={raw} is not a valid integer; using default {default:?}");
+            default
+        }
+    }
+}
+
+/// 当前进程生效的 (连接超时, 读取超时)。
+fn http_timeouts() -> (Duration, Duration) {
+    let connect = std::env::var(HTTP_CONNECT_TIMEOUT_ENV).ok();
+    let read = std::env::var(HTTP_READ_TIMEOUT_ENV).ok();
+    (
+        parse_timeout_secs(
+            connect.as_deref(),
+            HTTP_CONNECT_TIMEOUT,
+            HTTP_CONNECT_TIMEOUT_ENV,
+        ),
+        parse_timeout_secs(read.as_deref(), HTTP_READ_TIMEOUT, HTTP_READ_TIMEOUT_ENV),
+    )
+}
+
+/// P2-6 / A7：进程级 HTTP client（连接/读取超时显式配置）。
+///
+/// 按超时组合缓存：故障注入测试可在进程内改环境变量后再取 client，
+/// 不在热路径（每个文件下载一次），HashMap 查找开销可忽略。
+fn http_client() -> reqwest::Client {
+    type Key = (u64, u64);
+    static CLIENTS: std::sync::OnceLock<Mutex<HashMap<Key, reqwest::Client>>> =
+        std::sync::OnceLock::new();
+    let (connect, read) = http_timeouts();
+    let key = (connect.as_secs(), read.as_secs());
+    let mut clients = CLIENTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    clients
+        .entry(key)
+        .or_insert_with(|| {
+            reqwest::Client::builder()
+                .connect_timeout(connect)
+                .read_timeout(read)
+                .build()
+                .expect("failed to build reqwest HTTP client with timeouts")
+        })
+        .clone()
 }
 
 /// 根据 s3:// URL 构造一个已经注入好 endpoint/region/凭据 的 S3 客户端，
@@ -374,6 +444,41 @@ impl CloudIoManager {
         filename: &str,
         expected_sha256: Option<&str>,
     ) -> std::io::Result<String> {
+        self.ensure_local_file_verified_with_policy(
+            rt,
+            base_dir_or_url,
+            filename,
+            expected_sha256,
+            false,
+        )
+    }
+
+    /// 视频引用专用入口：URL 缓存命中也必须绑定 generation，避免同 URL 发布新对象后
+    /// 继续读取旧 sidecar。普通 CloudIO 入口保持历史的命中即信任语义。
+    pub(crate) fn ensure_local_file_verified_for_video(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        base_dir_or_url: &str,
+        filename: &str,
+        expected_sha256: Option<&str>,
+    ) -> std::io::Result<String> {
+        self.ensure_local_file_verified_with_policy(
+            rt,
+            base_dir_or_url,
+            filename,
+            expected_sha256,
+            true,
+        )
+    }
+
+    fn ensure_local_file_verified_with_policy(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        base_dir_or_url: &str,
+        filename: &str,
+        expected_sha256: Option<&str>,
+        strict_cache_verification: bool,
+    ) -> std::io::Result<String> {
         // 1. 本地路径处理
         if !base_dir_or_url.starts_with("s3://")
             && !base_dir_or_url.starts_with("gs://")
@@ -411,7 +516,8 @@ impl CloudIoManager {
 
         // 缓存命中：默认信任（原子写保证最终路径永远是完整文件）；
         // MEGADATA_VALIDATE_CACHE=1 时也校验，兜底防御磁盘 bit rot / 人为篡改。
-        if cache_path.exists()
+        if !strict_cache_verification
+            && cache_path.exists()
             && self.validate_on_hit
             && let Some(expected) = expected_sha256
         {
@@ -429,7 +535,7 @@ impl CloudIoManager {
                 }
             }
         }
-        if cache_path.exists() {
+        if !strict_cache_verification && cache_path.exists() {
             touch_cache_file(&cache_path);
             return Ok(cache_path.to_string_lossy().to_string());
         }
@@ -445,16 +551,31 @@ impl CloudIoManager {
             .map_err(|e| std::io::Error::other(format!("Failed to acquire cache lock: {e}")))?;
 
         let result = (|| -> std::io::Result<String> {
-            // 拿到锁后再查一次缓存：可能别的进程刚下载完
+            // 拿到锁后再查一次缓存：可能别的进程刚下载完。
+            // 视频缓存校验和失效均在同一把锁内，等待者不能复用其他 generation。
             if cache_path.exists() {
-                touch_cache_file(&cache_path);
-                return Ok(cache_path.to_string_lossy().to_string());
+                let stale = strict_cache_verification
+                    && expected_sha256.is_some_and(|expected| {
+                        sha256_file_hex(&cache_path).map_or(true, |actual| actual != expected)
+                    });
+                if stale {
+                    fs::remove_file(&cache_path)?;
+                } else {
+                    touch_cache_file(&cache_path);
+                    return Ok(cache_path.to_string_lossy().to_string());
+                }
             }
 
             // 5. 下载 → 写临时文件 → 校验 → 原子 rename。失败时清理临时文件并退避重试。
-            let tmp_path = self
-                .cache_dir
-                .join(format!("{cache_filename}.tmp.{}", std::process::id()));
+            // R07：临时文件名必须每次请求唯一——只带 pid 时，同进程内并发请求同一
+            // 缓存键（例如预取线程与 Mixer 子流）会互相截断/删除对方的临时文件。
+            static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let tmp_seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp_path = self.cache_dir.join(format!(
+                "{cache_filename}.tmp.{}.{}",
+                std::process::id(),
+                tmp_seq
+            ));
             let mut last_err: Option<std::io::Error> = None;
             for attempt in 0..DOWNLOAD_ATTEMPTS {
                 if attempt > 0 {
@@ -486,20 +607,17 @@ impl CloudIoManager {
         })();
 
         drop(lock_file); // 释放锁（Download 完成即释放，不串行化后续读）
-        // ★ 评审 §3.7：成功路径上删除 `.lock` 文件本身。
-        //   旧实现只 `drop(lock_file)` 释放 fd，文件留在磁盘上——唯一的删除路径是
-        //   `enforce_cache_limit` 的 LRU 清理分支，而那只在缓存**超限**时才跑。
-        //   于是长期使用的缓存目录会按 shard 数线性累积空 `.lock` 小文件。
-        //   只在成功时删：失败时保留它（便于并发进程继续排队等待同一把锁，
-        //   删掉会让其他进程另起一把锁、破坏单飞语义）。
+        // R07：**不删除锁文件**。flock 锁定的是已打开的 inode，不是路径：
+        // A 释放后 unlink，等待中的 B 仍持有旧 inode，而新请求 C 会创建另一个
+        // inode L' —— B 与 C 可同时进入同一缓存键的下载临界区，单飞保证失效。
+        // 锁文件按缓存键固定存在，容量可忽略；需要清理应设计独立协调协议。
         if result.is_ok() {
-            let _ = fs::remove_file(&lock_path);
             self.enforce_cache_limit(&cache_path);
         }
         result
     }
 
-    /// 清扫进程死亡后遗留的 `.tmp.<pid>` 孤儿文件（每个 manager 实例只跑一次）。
+    /// 清扫进程死亡后遗留的 `.tmp.<pid>.<seq>` 孤儿文件（每个 manager 实例只跑一次）。
     ///
     /// **触发点**：`CloudIoManager::new()`（构造期，每个 reader 构造都会经过）。
     /// ★ 评审 §3.4：旧触发点在 `enforce_cache_limit` 顶部，而后者只在云端下载
@@ -534,13 +652,15 @@ impl CloudIoManager {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            // 形如 `shard_00000.bin.tmp.12345`：只认 `.tmp.` 后带**纯数字**的
+            // 形如 `shard_00000.bin.tmp.12345.7`：只认 `.tmp.` 后的 pid 段为纯数字
+            // （R07 起追加了每请求唯一的 seq 段，pid 段仍是第一段）。
             if !name.contains(".tmp.") {
                 continue;
             }
-            let Some((_, pid_str)) = name.rsplit_once(".tmp.") else {
+            let Some((_, rest)) = name.rsplit_once(".tmp.") else {
                 continue;
             };
+            let pid_str = rest.split('.').next().unwrap_or("");
             if pid_str.parse::<u32>().is_err() {
                 continue;
             }
@@ -587,8 +707,18 @@ impl CloudIoManager {
                 // P2-6：显式 client（连接/单次读取超时），不再用无超时的 `reqwest::get`。
                 let mut response = http_client().get(parsed_url.as_str()).send().await
                     .map_err(|e| std::io::Error::other(format!("HTTP download failed: {e}")))?;
-                response.error_for_status_ref()
-                    .map_err(|e| std::io::Error::other(format!("HTTP status error: {e}")))?;
+                response.error_for_status_ref().map_err(|e| {
+                    // R09：404 必须保留为 NotFound——无 hash 的旧 `.cu` 只在
+                    // "文件确实不存在"时允许兼容；500/403/超时等必须向上传播。
+                    if e.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            RemoteObjectMissing(format!("HTTP status error: {e}")),
+                        )
+                    } else {
+                        std::io::Error::other(e)
+                    }
+                })?;
                 while let Some(chunk) = response.chunk().await
                     .map_err(|e| std::io::Error::other(format!("Failed to read response chunk: {e}")))?
                 {
@@ -597,17 +727,25 @@ impl CloudIoManager {
             } else {
                 // S3 / GCS 协议：自行构造 store，避免访问 EC2 IMDS
                 let path_str = parsed_url.path().trim_start_matches('/');
+                let map_store_err = |e: object_store::Error| {
+                    if matches!(&e, object_store::Error::NotFound { .. }) {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            RemoteObjectMissing(format!("Object store fetch failed: {e}")),
+                        )
+                    } else {
+                        std::io::Error::other(e)
+                    }
+                };
                 let response = if parsed_url.scheme() == "s3" {
                     let store = build_s3_store(parsed_url)?;
                     let location = ObjectPath::from(path_str);
-                    store.get(&location).await
-                        .map_err(|e| std::io::Error::other(format!("Object store fetch failed: {e}")))?
+                    store.get(&location).await.map_err(map_store_err)?
                 } else {
                     // 其他对象存储（GCS / Azure）继续走 parse_url
                     let (store, location) = object_store::parse_url(parsed_url)
                         .map_err(|e| std::io::Error::other(format!("Failed to parse object store URL: {e}")))?;
-                    store.get(&location).await
-                        .map_err(|e| std::io::Error::other(format!("Object store fetch failed: {e}")))?
+                    store.get(&location).await.map_err(map_store_err)?
                 };
                 // GetResult::into_stream 分块搬运（1MB 级 chunk，避免整文件驻留内存）
                 use futures_util::StreamExt as _;
@@ -683,6 +821,21 @@ impl CloudIoManager {
                 continue;
             }
             if p == just_added {
+                // R08：刚下载的文件必须计入总量，只是不进入淘汰候选。旧实现
+                // 直接 continue，导致它占用的字节完全不参与上限判断——缓存
+                // 可以稳定超出配置上限约一个文件大小。
+                if let Ok(meta) = entry.metadata() {
+                    total = total.saturating_add(meta.len());
+                    if meta.len() > self.cache_limit_bytes {
+                        tracing::warn!(
+                            "cache entry {} is {} bytes, larger than the configured cache limit {} bytes; \
+                             it is protected as the just-downloaded file and will not be evicted",
+                            p.display(),
+                            meta.len(),
+                            self.cache_limit_bytes
+                        );
+                    }
+                }
                 continue; // 刚下载的文件最热，永不驱逐
             }
             if let Ok(meta) = entry.metadata() {
@@ -707,13 +860,8 @@ impl CloudIoManager {
                 break;
             }
             if fs::remove_file(&path).is_ok() {
-                // 顺带清理同名 .lock
-                if let Some(stem) = path.file_name() {
-                    let _ = fs::remove_file(
-                        self.cache_dir
-                            .join(format!("{}.lock", stem.to_string_lossy())),
-                    );
-                }
+                // R07：不删除同名 `.lock`——锁文件是跨进程单飞协议的稳定身份，
+                // 删除会让等待者与新请求持有不同 inode、破坏互斥。
                 total = total.saturating_sub(size);
                 tracing::debug!(
                     "🧹 Cache over limit, evicted: {} (-{} bytes)",
@@ -828,6 +976,44 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::time::SystemTime;
+
+    /// A7：超时环境变量解析——合法正整数生效，空/0/非法值回退默认。
+    #[test]
+    fn http_timeout_env_parsing() {
+        let default = Duration::from_secs(60);
+        assert_eq!(
+            parse_timeout_secs(Some("5"), default, "X"),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            parse_timeout_secs(Some(" 7 "), default, "X"),
+            Duration::from_secs(7)
+        );
+        assert_eq!(parse_timeout_secs(None, default, "X"), default);
+        assert_eq!(parse_timeout_secs(Some(""), default, "X"), default);
+        assert_eq!(parse_timeout_secs(Some("0"), default, "X"), default);
+        assert_eq!(parse_timeout_secs(Some("abc"), default, "X"), default);
+        assert_eq!(parse_timeout_secs(Some("-1"), default, "X"), default);
+    }
+
+    #[test]
+    fn missing_source_excludes_cache_not_found() {
+        let cache_error = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(!is_missing_source_file(
+            &cache_error,
+            "https://example.test/data"
+        ));
+        assert!(is_missing_source_file(&cache_error, "/local/data"));
+        let remote_error = std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            RemoteObjectMissing("HTTP 404".to_string()),
+        );
+        assert!(is_missing_source_file(
+            &remote_error,
+            "https://example.test/data"
+        ));
+        assert!(is_missing_source_file(&remote_error, "s3://bucket/data"));
+    }
 
     #[test]
     fn test_parse_size_bytes() {
@@ -1123,8 +1309,8 @@ mod tests {
         let warm = mk("warm.bin", 7200); // 2 小时未触摸
         let hot = mk("hot.bin", 0); // 刚写入
 
-        // 参与统计的是 cold+warm=200B（just_added 受保护、不计入），上限 150B →
-        // 必须驱逐 1 个：应选最久未被触摸的 cold.bin
+        // R08：just_added 也计入总量（但不参与淘汰）：cold+warm+hot=300B，上限
+        // 150B → 必须驱逐最冷的 cold 与 warm，hot 保留；最终缓存不超过上限。
         let mgr = make_test_manager(dir.clone(), 150, false, LocalVerifyMode::Off);
         mgr.enforce_cache_limit(&hot);
 
@@ -1132,7 +1318,10 @@ mod tests {
             !cold.exists(),
             "the least recently touched shard should be evicted"
         );
-        assert!(warm.exists(), "a warmer shard should not be evicted");
+        assert!(
+            !warm.exists(),
+            "eviction must continue until the cache fits the limit (just_added counts toward the total)"
+        );
         assert!(
             hot.exists(),
             "the just-written shard is protected by just_added and should not be evicted"
@@ -1163,8 +1352,9 @@ mod tests {
         let cold = mk("cold.bin", 7200);
         let hot = mk("hot.bin", 0);
 
-        // tmp 若被计入：total=300B > 150B ⇒ 先驱逐 inflight（最旧）→ 测试失败。
-        // 正确行为：tmp 不计入（参与统计只有 cold=100B ≤ 150B，甚至无需驱逐）。
+        // tmp 若被计入：total=300B > 150B ⇒ 可能先驱逐 inflight（最旧）→ 测试失败。
+        // 正确行为：tmp 不计入；just_added(hot) 计入 ⇒ total=200B > 150B，只能
+        // 驱逐 cold，inflight 与 hot 都保留。
         let mgr = make_test_manager(dir.clone(), 150, false, LocalVerifyMode::Off);
         mgr.enforce_cache_limit(&hot);
 
@@ -1173,8 +1363,8 @@ mod tests {
             "in-flight .tmp.<pid> file must not be evicted"
         );
         assert!(
-            cold.exists(),
-            "with tmp excluded, cold.bin fits within the limit"
+            !cold.exists(),
+            "with tmp excluded and just_added counted, the over-limit cache can only evict cold.bin"
         );
         assert!(hot.exists(), "just-added file stays protected");
         let _ = fs::remove_dir_all(&dir);

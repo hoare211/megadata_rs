@@ -1,6 +1,6 @@
 """仿真器测试：合成 plan 的纯函数语义 + 真实 index.json 的 plan 一致性 + CLI 冒烟。
 
-仿真模型假设见 ``megadata.simulation`` 模块 docstring。
+公开说明：`docs/guide/使用指南.md` §7。
 """
 import json
 import os
@@ -23,7 +23,8 @@ from megadata.simulation import (
 
 TOKENIZER_PATH = os.environ.get(
     "TOKENIZER_PATH",
-    os.environ.get("BBPE_TOKENIZER_DIR", "./tokenizer"),
+    "../bbpe_rs/model_learn_tokenizer" if os.path.exists("../bbpe_rs/model_learn_tokenizer")
+    else "./model_learn_tokenizer",
 )
 TOKENIZER_PATH = os.path.abspath(TOKENIZER_PATH)
 BATCH_SIZE = 4

@@ -29,7 +29,8 @@ from megadata.validate import validate
 
 TOKENIZER_PATH = os.environ.get(
     "TOKENIZER_PATH",
-    os.environ.get("BBPE_TOKENIZER_DIR", "./tokenizer"),
+    "../bbpe_rs/model_learn_tokenizer" if os.path.exists("../bbpe_rs/model_learn_tokenizer")
+    else "./model_learn_tokenizer",
 )
 TOKENIZER_PATH = os.path.abspath(TOKENIZER_PATH)
 BATCH_SIZE = 2
@@ -277,7 +278,6 @@ def test_f24_mix_epoch_advances_and_resumes(dsdirs):
     assert m2.epoch == 5, "恢复后 epoch 必须反映恢复到的轮号"
 
 
-@pytest.mark.real_tokenizer
 def test_f32_validate_reports(dsdirs):
     rep = validate(dsdirs["pt"], world_size=1, expect_batch_size=BATCH_SIZE)
     assert rep["ok"], [c for c in rep["checks"] if not c["ok"]]

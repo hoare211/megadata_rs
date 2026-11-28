@@ -39,7 +39,7 @@ jobs:
 
   # ============================================================
   # rust-test：clippy -D warnings + 单测
-  # 注：bbpe_rs 由 Cargo.toml 的 git tag 依赖自动拉取，无需额外 checkout。
+  # 注：bbpe_rs 由 Cargo.toml 的 crates.io 依赖自动拉取，无需额外 checkout。
   # ============================================================
   rust-test:
     runs-on: ubuntu-latest
@@ -52,11 +52,11 @@ jobs:
       - name: clippy（仅本 crate；bbpe_rs 的 warning 不归本仓库管）
         # --all-targets：连测试代码一起 lint（默认只查非测试目标，#[cfg(test)] 里的
         # clippy 命中会被漏掉）
-        run: cargo clippy --all-targets -p megadata_rs -- -D warnings
+        run: cargo clippy --locked --all-targets -p megadata_rs -- -D warnings
       - name: cargo test
         # proptest fuzz 单测约 8 分钟，CI 先 skip（nightly 覆盖全量）；
         # 本地全量：去掉 `--skip fuzz_document_aware`，或用 PROPTEST_CASES=128 压缩时间。
-        run: cargo test --lib -- --skip fuzz_document_aware
+        run: cargo test --locked --lib -- --skip fuzz_document_aware
 
   # ============================================================
   # python-test：maturin 构建扩展 + pytest
@@ -82,5 +82,8 @@ jobs:
         run: .venv/bin/maturin develop --release
       - name: 安装测试依赖（pyproject [dev]）
         run: uv pip install --python .venv/bin/python "pytest>=8" "moto[server]>=5" zstandard numpy
-      - name: pytest
-        run: .venv/bin/python -m pytest tests/
+      - name: pytest（跳过门）
+        run: .venv/bin/python tools/test_gate.py
+      - name: 发布版本与构建溯源（仅 tag）
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: .venv/bin/python tools/verify_release.py --strict-fresh

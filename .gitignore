@@ -43,3 +43,5 @@ tools/verify/builds.json
 
 # ---------- 杂项 ----------
 fix.md
+AGENTS.md
+.env

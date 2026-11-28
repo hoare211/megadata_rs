@@ -49,7 +49,7 @@ use std::os::windows::fs::FileExt as _PreadExt;
 /// **读满或报错**（Windows 侧手动补读，见下）。
 #[cfg(unix)]
 #[inline]
-fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+pub(crate) fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     file.read_exact_at(buf, offset)
 }
 
@@ -60,7 +60,7 @@ fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> 
 /// 两平台契约一致（短读=0 即 `UnexpectedEof`，同 `read_exact` 语义）。
 #[cfg(windows)]
 #[inline]
-fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+pub(crate) fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     let mut filled = 0usize;
     while filled < buf.len() {
         match file.seek_read(&mut buf[filled..], offset + filled as u64) {
@@ -167,7 +167,7 @@ struct VideoBlobFile {
 }
 
 impl VideoBlobStore {
-    fn new_empty() -> Self {
+    pub(crate) fn new_empty() -> Self {
         VideoBlobStore {
             files: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -369,6 +369,13 @@ impl VideoBlobStore {
     /// `fetch_update`（CAS 循环）**连同检查带占用一步完成**：任一线程观察到
     /// "cur + len > limit" 即重试，成功即视为已预留该额度。
     pub fn read_tracked(&self, store_id: u64, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+        let _reservation = self.reserve_ondemand(len);
+        self.read(store_id, offset, len)
+    }
+
+    /// Shared by local and reference reads in the receiving process. Its reader's last
+    /// configured limit applies; callers without a reader may configure the global store.
+    pub(crate) fn reserve_ondemand(&self, len: u64) -> VideoReadReservation<'_> {
         const ONDEMAND_WAIT_TICK: std::time::Duration = std::time::Duration::from_millis(50);
         let limit = self.ondemand_limit.load(Ordering::Relaxed);
         if limit > 0 {
@@ -387,11 +394,7 @@ impl VideoBlobStore {
                 while self
                     .in_flight_bytes
                     .fetch_update(Ordering::Acquire, Ordering::Acquire, |cur| {
-                        if cur.saturating_add(len) > limit {
-                            None // 超限：不占用，重试等待
-                        } else {
-                            Some(cur + len)
-                        }
+                        cur.checked_add(len).filter(|next| *next <= limit)
                     })
                     .is_err()
                 {
@@ -402,10 +405,20 @@ impl VideoBlobStore {
             // 不限：仅记账（诊断口径不变）
             self.in_flight_bytes.fetch_add(len, Ordering::Acquire);
         }
-        let result = self.read(store_id, offset, len);
-        // 交付：任何路径（含读失败）都归还额度，账本守恒
-        self.in_flight_bytes.fetch_sub(len, Ordering::Release);
-        result
+        VideoReadReservation { store: self, len }
+    }
+}
+
+pub(crate) struct VideoReadReservation<'a> {
+    store: &'a VideoBlobStore,
+    len: u64,
+}
+
+impl Drop for VideoReadReservation<'_> {
+    fn drop(&mut self) {
+        self.store
+            .in_flight_bytes
+            .fetch_sub(self.len, Ordering::Release);
     }
 }
 
@@ -609,6 +622,20 @@ mod tests {
     /// clip 时可同时观察到在途为 0，把在途量推过上限（这里 4×2MiB > 4MiB）。
     /// 新实现 `fetch_update` 原子预留，峰值恒 ≤ 上限。watchdog 线程持续采样，
     /// 任一时刻超限即失败（对新实现恒绿；对旧实现在负载足够时稳定复现）。
+    #[test]
+    fn max_u64_limit_reservation_does_not_overflow() {
+        let store = VideoBlobStore::new_empty();
+        store.set_ondemand_limit(u64::MAX);
+        let first = store.reserve_ondemand(u64::MAX - 1);
+        assert_eq!(store.in_flight_bytes(), u64::MAX - 1);
+        drop(first);
+        assert_eq!(store.in_flight_bytes(), 0);
+        let second = store.reserve_ondemand(u64::MAX);
+        assert_eq!(store.in_flight_bytes(), u64::MAX);
+        drop(second);
+        assert_eq!(store.in_flight_bytes(), 0);
+    }
+
     #[test]
     fn concurrent_read_tracked_never_exceeds_ondemand_limit() {
         const CLIP: u64 = 2 * 1024 * 1024; // 2 MiB/clip

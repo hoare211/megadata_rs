@@ -1,0 +1,14 @@
+# 三套 feature 各自使用独立 target 目录，避免依赖图互相覆盖、重复编译：
+#   target/default           默认特性（default = []）：cargo build / test / clippy
+#   target/python-extension  maturin 打包（--features python-extension）
+#   target/pyo3-tests        Rust 侧 Python 单测（--features pyo3-tests）
+#
+# maturin 不支持 cargo alias，构建 Python 扩展时须显式指定目录：
+#   maturin develop --release --target-dir target/python-extension
+
+[build]
+target-dir = "target/default"
+
+[alias]
+# 用法：cargo pyo3-test --lib
+pyo3-test = "test --features pyo3-tests --target-dir target/pyo3-tests"

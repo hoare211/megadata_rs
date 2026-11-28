@@ -41,7 +41,8 @@ from megadata import (
 
 TOKENIZER_PATH = os.environ.get(
     "TOKENIZER_PATH",
-    os.environ.get("BBPE_TOKENIZER_DIR", "./tokenizer"),
+    "../bbpe_rs/model_learn_tokenizer" if os.path.exists("../bbpe_rs/model_learn_tokenizer")
+    else "./model_learn_tokenizer",
 )
 # 转绝对路径：后续测试可能 os.chdir（云缓存测试），相对路径会失效
 TOKENIZER_PATH = os.path.abspath(TOKENIZER_PATH)
@@ -246,15 +247,46 @@ def test_elastic_anchor_change_keeps_consumed(pt_variants):
     # 新实例 + 不同 ncn：state 里的 ncn=1 会触发 reader 重建
     resumed = BatchStream(pt_variants["agg"], batch_size=BATCH_SIZE, max_seq_len=MAX_SEQ_LEN, world_size=1, rank=0,
                                    seed=42, partition="relaxed", num_canonical_nodes=2)
-    resumed.load_state_dict(state)
-    assert resumed.state_dict()["in_epoch_pos"] == CONSUME_BEFORE_CKPT, \
-        "ncn 变化后游标必须保留（旧实现被清零）"
-    # 行为断言：真的 seek 到了继续点（剩余 = 本轮总长 - 已消费），而不是从头读。
-    # F-08：恢复后 len() 即"剩余"（与 MixBatchStream 确定性模式同口径），与产出数直接对齐。
-    full = len(BatchStream(pt_variants["agg"], batch_size=BATCH_SIZE, max_seq_len=MAX_SEQ_LEN,
-                            world_size=1, rank=0, seed=42, partition="relaxed", num_canonical_nodes=2))
-    assert len(resumed) == full - CONSUME_BEFORE_CKPT, "恢复后 len() 应为剩余（整轮长 - 已消费）"
-    assert sum(1 for _ in resumed) == full - CONSUME_BEFORE_CKPT, "恢复后应恰好产出剩余（不重读）"
+    with pytest.raises(ValueError, match="num_canonical_nodes"):
+        resumed.load_state_dict(state)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("field,value", [
+    ("num_canonical_nodes", 2), ("num_workers", 2), ("worker_id", 1),
+    ("partition", "relaxed"), ("shard_order", "sequential"),
+])
+def test_resume_rejects_read_order_topology_changes(pt_variants, mixed, field, value):
+    args = dict(batch_size=BATCH_SIZE, max_seq_len=MAX_SEQ_LEN, world_size=1, rank=0)
+    loader = (MixBatchStream([{"path": pt_variants["agg"], "weight": 1.0}], **args)
+              if mixed else BatchStream(pt_variants["agg"], **args))
+    try:
+        state = loader.state_dict()
+        state["topology"][field] = value
+        with pytest.raises(ValueError, match=field):
+            loader.load_state_dict(state)
+    finally:
+        loader.close()
+
+
+def test_build_output_directory_lock_and_preservation(tmp_path):
+    import fcntl
+
+    out = tmp_path / "locked"
+    out.mkdir()
+    fd = os.open(out, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(Exception, match="already in use"):
+            _build(str(out))
+        assert list(out.iterdir()) == []
+    finally:
+        os.close(fd)
+    _build(str(out))
+    before = {p.name: p.read_bytes() for p in out.iterdir()}
+    with pytest.raises(Exception, match="not empty"):
+        _build(str(out))
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == before
 
 
 def test_resume_after_fork_simulation(pt_variants):
@@ -286,23 +318,74 @@ def test_resume_after_fork_simulation(pt_variants):
     assert torch.equal(next(iter(m2))["input_ids"], nxt), "续训首个 batch 应与原序列接续一致"
 
 
-def test_resume_topology_mismatch_warns(pt_variants):
-    """续训拓扑与快照不一致 → 必须显式告警（per-rank 进度无法跨拓扑换算）；一致时静默。"""
-    args = dict(batch_size=BATCH_SIZE, max_seq_len=MAX_SEQ_LEN, world_size=2, seed=42)
-    st = BatchStream(pt_variants["agg"], rank=0, **args, shuffle=False).state_dict()
-    other = BatchStream(pt_variants["agg"], rank=1, **args, shuffle=False)
-    with pytest.warns(UserWarning, match="topology differs"):
-        other.load_state_dict(st)
-    same = BatchStream(pt_variants["agg"], rank=0, **args, shuffle=False)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", UserWarning)  # 拓扑一致时不得告警
-        same.load_state_dict(st)
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("shuffle", [False, "permutation"])
+@pytest.mark.parametrize("field", ["rank", "world_size"])
+@pytest.mark.parametrize("missing", [False, True])
+def test_resume_topology_mismatch_rejected(pt_variants, mixed, shuffle, field, missing):
+    """非零消费游标只能应用到同一 rank/world_size；缺失字段同样拒绝。"""
+    def make(**topology):
+        args = dict(batch_size=BATCH_SIZE, max_seq_len=MAX_SEQ_LEN,
+                    seed=42, shuffle=shuffle, world_size=2, rank=0)
+        args.update(topology)
+        return (MixBatchStream([{"path": pt_variants["agg"], "weight": 1.0}], **args)
+                if mixed else BatchStream(pt_variants["agg"], **args))
 
-    # 置换模式（BatchStream）同样告警
-    stp = BatchStream(pt_variants["agg"], rank=0, **args).state_dict()
-    otherp = BatchStream(pt_variants["agg"], rank=1, **args)
-    with pytest.warns(UserWarning, match="topology differs"):
-        otherp.load_state_dict(stp)
+    source = make()
+    try:
+        it = iter(source)
+        next(it)
+        state = source.state_dict()
+        expected = next(it)["input_ids"].clone()
+    finally:
+        source.close()
+    assert state["steps_yielded" if mixed else "in_epoch_pos"] == 1
+    other = make(**({} if missing else {field: 1 if field == "rank" else 3}))
+    try:
+        if missing:
+            state["topology"].pop(field)
+        before = other.state_dict()
+        with pytest.raises(ValueError, match=field):
+            other.load_state_dict(state)
+        assert other.state_dict() == before, "拒绝恢复不得修改当前游标"
+    finally:
+        other.close()
+    if not missing:
+        same = make()
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", UserWarning)
+                same.load_state_dict(state)
+            assert torch.equal(next(iter(same))["input_ids"], expected)
+        finally:
+            same.close()
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("worker_id", [0, 1])
+def test_resume_same_worker_topology_is_exact(pt_variants, monkeypatch, mixed, worker_id):
+    """worker 内保存的快照可在相同 worker 分区恢复，不能误拒绝合法多 worker。"""
+    import megadata.engine as engine
+
+    monkeypatch.setattr(engine, "_detect_workers", lambda: (2, worker_id))
+    source = _make_resumable(pt_variants, mixed)
+    try:
+        it = iter(source)
+        next(it)
+        state = source.state_dict()
+        expected = [next(it)["input_ids"].clone() for _ in range(2)]
+    finally:
+        source.close()
+    assert state["topology"]["num_workers"] == 2
+    assert state["topology"]["worker_id"] == worker_id
+    resumed = _make_resumable(pt_variants, mixed)
+    try:
+        resumed.load_state_dict(state)
+        it = iter(resumed)
+        for batch in expected:
+            assert torch.equal(next(it)["input_ids"], batch)
+    finally:
+        resumed.close()
 
 
 # ============================================================
@@ -922,3 +1005,67 @@ def test_sft_arrow_compression():
             assert torch.equal(x["input_ids"], y["input_ids"])
             assert torch.equal(x["labels"], y["labels"])
             assert torch.equal(x["position_ids"], y["position_ids"])
+
+
+# ============================================================
+# A5: 精确恢复契约（seed / shuffle 拒绝 + 多位置逐批一致）
+# ============================================================
+def _make_resumable(pt_variants, mixed: bool):
+    args = dict(batch_size=BATCH_SIZE, max_seq_len=MAX_SEQ_LEN, world_size=1, rank=0,
+                seed=42, shuffle=False, shard_order="sequential")
+    if mixed:
+        return MixBatchStream([{"path": pt_variants["agg"], "weight": 1.0}], **args)
+    return BatchStream(pt_variants["agg"], **args)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("mutation", ["drop_seed", "drop_shuffle", "seed_mismatch", "shuffle_mismatch"])
+def test_resume_rejects_missing_or_mismatched_read_order(pt_variants, mixed, mutation):
+    """R05/A5：快照缺 seed/shuffle 或取值不一致时必须响亮拒绝，不得静默套用旧游标。"""
+    loader = _make_resumable(pt_variants, mixed)
+    try:
+        state = loader.state_dict()
+        if mutation == "drop_seed":
+            state.pop("seed")
+            expected = "seed"
+        elif mutation == "drop_shuffle":
+            state.pop("shuffle")
+            expected = "shuffle"
+        elif mutation == "seed_mismatch":
+            state["seed"] = int(state["seed"]) + 1
+            expected = "seed"
+        else:
+            state["shuffle"] = not bool(state["shuffle"])
+            expected = "shuffle"
+        with pytest.raises(ValueError, match=expected):
+            loader.load_state_dict(state)
+    finally:
+        loader.close()
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_resume_is_batch_exact_at_multiple_positions(pt_variants, mixed):
+    """R05/A5：在多个消费位置中断并恢复，后续 batch 必须与连续运行逐批一致。"""
+    base_loader = _make_resumable(pt_variants, mixed)
+    baseline = _collect_batches(base_loader)
+    total = len(baseline)
+    assert total >= 4, f"数据集太小，无法覆盖多个中断位置（{total} batches）"
+
+    for pos in sorted({0, 1, total // 2, total - 1}):
+        loader = _make_resumable(pt_variants, mixed)
+        it = iter(loader)
+        consumed = [next(it)["input_ids"].clone() for _ in range(pos)]
+        for i, batch in enumerate(consumed):
+            assert torch.equal(batch, baseline[i]), f"中断位置 {pos} 的第 {i} 个 batch 与基线不一致"
+        state = loader.state_dict()
+        loader.close()
+
+        resumed = _make_resumable(pt_variants, mixed)
+        resumed.load_state_dict(state)
+        tail = _collect_batches(resumed)
+        assert len(tail) == total - pos, (
+            f"{mixed=} {pos=}：恢复后应剩 {total - pos} 个 batch，实际 {len(tail)}")
+        for i, batch in enumerate(tail):
+            assert torch.equal(batch, baseline[pos + i]), (
+                f"{mixed=} {pos=}：恢复后第 {i} 个 batch 与连续运行不一致")
+        resumed.close()

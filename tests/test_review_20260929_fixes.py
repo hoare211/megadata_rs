@@ -259,7 +259,6 @@ def test_f6_loader_options_shard_order_normalization():
         LoaderOptions(shard_order="sorted")
 
 
-@pytest.mark.real_tokenizer
 def test_f6_plan_sequential_identity_and_multiset_conservation(tmp_path):
     """纯函数层（RoundRobin）：sequential 下全局序恒为 0..n（跨 epoch 稳定）；
     random 下顺序被打散但 multiset 守恒（只换序、不换数）。
@@ -286,7 +285,6 @@ def test_f6_plan_sequential_identity_and_multiset_conservation(tmp_path):
     assert sorted(rnd) == sorted(list(range(n)) * 3), "multiset 守恒：打散只换序不换数"
 
 
-@pytest.mark.real_tokenizer
 def test_f6_plan_sequential_multi_worker_disjoint_and_cover(tmp_path):
     """多 worker：sequential 下 RoundRobin 按扁平编号取模分配——互斥且并集全覆盖。"""
     import megadata._rust as _rust

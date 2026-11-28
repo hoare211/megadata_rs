@@ -37,7 +37,8 @@ from megadata.mask_adapter import flatten_and_unpad, repad_to_batch, sft_row_len
 
 TOKENIZER_PATH = os.environ.get(
     "TOKENIZER_PATH",
-    os.environ.get("BBPE_TOKENIZER_DIR", "./tokenizer"),
+    "../bbpe_rs/model_learn_tokenizer" if os.path.exists("../bbpe_rs/model_learn_tokenizer")
+    else "./model_learn_tokenizer",
 )
 TOKENIZER_PATH = os.path.abspath(TOKENIZER_PATH)
 BATCH_SIZE = 2

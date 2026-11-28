@@ -12,12 +12,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
+import sys
+import textwrap
 from typing import Any, Dict, Iterable, List, Sequence, Set
 
 import pytest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_TOKENIZER = os.environ.get("BBPE_TOKENIZER_DIR") or os.path.join(REPO_ROOT, "tokenizer")
+DEFAULT_TOKENIZER = os.path.join(REPO_ROOT, "..", "bbpe_rs", "model_learn_tokenizer")
 
 MAX_SEQ_LEN = 64
 BATCH_SIZE = 4
@@ -130,3 +133,19 @@ def total_batches(index_path: str) -> int:
 
 def unique_keys(keys: Iterable[bytes]) -> Set[bytes]:
     return set(keys)
+
+
+def run_python_subprocess(source: str, *, timeout: float = 180,
+                          env: Dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    """在独立解释器中运行一段脚本（A3 受限内存 / A8 跨进程屏障用）。
+
+    子进程继承当前环境；`env` 里的键覆盖同名变量。工作目录固定为仓库根，
+    便于继承已安装的 `megadata` 扩展。
+    """
+    full_env = os.environ.copy()
+    if env:
+        full_env.update({k: str(v) for k, v in env.items()})
+    return subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(source)],
+        capture_output=True, text=True, timeout=timeout, cwd=REPO_ROOT, env=full_env,
+    )

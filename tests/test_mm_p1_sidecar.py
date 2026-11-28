@@ -1,8 +1,8 @@
 """多模态 P1 sidecar 集成测试（P1-T7，sidecar 格式冻结 §9 清单全落地）。
 
-**独立实现原则**：sidecar 三文件用 Python ``struct.pack`` 按字节布局手工拼装
-（**不依赖 Rust writer 绑定**）——这同时是对格式契约"可被独立实现"的交叉验证；
-Rust writer→reader roundtrip 与原子性/恢复语义
+**独立实现原则**：sidecar 三文件用 Python ``struct.pack`` 按
+manifest schema 约定的字节布局手工拼装（**不依赖 Rust writer 绑定**）——这同时是对格式契约
+"可被独立实现"的交叉验证；Rust writer→reader roundtrip 与原子性/恢复语义
 （§6：单次调用内 blob+rec+mm_cu 三者原子成对更新、半成品 shard 收尾失败
 整体作废重写）已由 ``builder::sidecar`` / ``runtime::mm_sidecar`` 单测覆盖，
 本文件在读取端补充"半成品不静默"的集成验证。

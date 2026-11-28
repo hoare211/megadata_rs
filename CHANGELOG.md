@@ -3,6 +3,27 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.0] - 2026-11-28
+
+同步上层项目 `feat/multimodal-expansion` 的可靠性收敛成果。
+
+### Added
+
+- **跨进程视频引用**：batch 携带可重建的视频引用，接收进程按 manifest
+  重新定位并校验 sha256；文件替换、代际不符或越界时显式报错。
+- **HTTP 超时控制**：新增 `MEGADATA_HTTP_CONNECT_TIMEOUT_SECS` 与
+  `MEGADATA_HTTP_READ_TIMEOUT_SECS`，避免连接或 body 读取无限阻塞。
+- **发布溯源与验收门**：扩展暴露源码 commit/dirty 构建信息，新增发布一致性
+  检查、测试跳过门、契约不变量与确定性故障回归测试。
+- **可复现基准矩阵**：新增基准数据构建、指标采集、矩阵运行脚本及对应测试。
+
+### Changed
+
+- 流读取、预取、取消、续训与多媒体生命周期按可靠性复审结果加固，错误不再
+  被静默解释为 EOF 或空数据。
+- Rust 最低工具链口径明确为 1.88；开发构建隔离 target 目录并精简调试产物。
+- `bbpe_rs` 继续使用 crates.io 0.1.0，公开仓库不依赖兄弟目录。
+
 ## [0.2.0] - 2026-11-10
 
 首个公开版本。

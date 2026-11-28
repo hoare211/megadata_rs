@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-[![Rust](https://img.shields.io/badge/Rust-1.85+-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/Rust-1.88+-orange.svg)](https://www.rust-lang.org)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org)
 [![PyO3](https://img.shields.io/badge/Binding-PyO3-red.svg)](https://github.com/PyO3/pyo3)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -75,6 +75,10 @@ disk I/O congestion — and moves samples from raw corpora to GPU tensors with
     (PT+zstd lands at ~42% of that); plan disk capacity at ~0.42×.
   * **Prefetch window throttling**: `predownload` caps in-flight batches
     (default 16), smoothing I/O bursts and bounding prefetch memory.
+  * **Cross-process video references**: workers can hand video entries to the
+    main process; the receiver reopens and verifies them against the manifest.
+  * **Bounded HTTP waits**: configurable connect and body-read timeouts prevent
+    stalled remote reads from hanging training indefinitely.
   * **Permutation shuffle**: Rust builds a deterministic batch-level permutation
     from `(seed, epoch)`, shrinking `state_dict` from gigabytes of buffer to a
     few dozen bytes and making it reproducible across processes.
@@ -88,7 +92,7 @@ disk I/O congestion — and moves samples from raw corpora to GPU tensors with
 
 ## Installation
 
-Requires Rust 1.85+ (`edition = "2024"`), Python 3.8+ and `maturin`.
+Requires Rust 1.88+ (`edition = "2024"`), Python 3.8+ and `maturin`.
 `bbpe_rs` (the tokenizer) is a regular crates.io dependency and is fetched
 automatically — nothing to place by hand:
 

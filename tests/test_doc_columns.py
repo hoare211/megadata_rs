@@ -1,6 +1,6 @@
 """文档级旁路列（doc_ids / loss_weights）端到端：构建 → 落盘 → 读取 → DLPack 透出。
 
-覆盖范围：
+公开行为见 `docs/guide/使用指南.md` §3.6：
 - 构建期 `BuildConfig(extra_columns=True)` ⇒ 写 `.col_doc_ids` / `.col_loss_weights`
 - 读取端按 manifest schema key 透出 DLPack capsule（i32 / float16）
 - 关闭开关时：无列文件、batch dict 不出现这两个 key（零额外开销）

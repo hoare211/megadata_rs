@@ -23,7 +23,7 @@ benchmark tables) see the Chinese full guide [`使用指南.md`](使用指南.md
 
 | Component | Requirement |
 |---|---|
-| Rust | 1.85+ (`edition = "2024"`) |
+| Rust | 1.88+ (`edition = "2024"`) |
 | Python | 3.8+ |
 | Build tool | `maturin >= 1.0` |
 | Runtime deps | `torch >= 2.0`, `pyarrow >= 14` |
@@ -371,6 +371,9 @@ mid-training.
 | `WORLD_SIZE` / `RANK` | — | topology fallback (warns once) |
 | `MEGADATA_STRICT_TOPOLOGY` | off | `1` = forbid the env fallback |
 | `MEGADATA_SKIP_DDP_CHECK` | off | skip the `MixBatchStream` DDP length check |
+| `MEGADATA_VIDEO_REF` | on | `0`/`false` disables cross-process video references |
+| `MEGADATA_HTTP_CONNECT_TIMEOUT_SECS` | `10` | HTTP connect timeout in seconds |
+| `MEGADATA_HTTP_READ_TIMEOUT_SECS` | `60` | HTTP body-read timeout in seconds |
 | `BBPE_TOKENIZER_DIR` | — | tokenizer directory used by the test suite |
 
 ---

@@ -24,7 +24,7 @@ jobs:
         # PROPTEST_CASES 控制每条 property 的用例数（默认偏大，夜里有预算可放宽）。
         env:
           PROPTEST_CASES: 256
-        run: cargo test --lib -p megadata_rs
+        run: cargo test --locked --lib -p megadata_rs
       - name: 上传失败种子（仅失败时）
         if: failure()
         uses: actions/upload-artifact@v4

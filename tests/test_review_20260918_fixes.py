@@ -303,7 +303,7 @@ def test_p0_2_dataset_with_resumed_loader_is_picklable(pt_index):
     st = engine.state_dict()
     assert (st["epoch"], st["in_epoch_pos"]) == (0, 2)
 
-    ds = StreamingDataset(pt_index, batch_size=BATCH_SIZE, max_seq_len=MAX_SEQ_LEN)
+    ds = StreamingDataset(pt_index, batch_size=BATCH_SIZE, max_seq_len=MAX_SEQ_LEN, seed=7)
     ds.load_state_dict(st)                   # 构造并持有 loader（含 Rust 读头）
     assert ds._current_loader is not None
     with pytest.warns(UserWarning, match="spawn serialization dropped"):
@@ -324,7 +324,7 @@ def test_p0_2_spawn_workers_iterate_after_resume(pt_index):
         next(it)
     st = engine.state_dict()
 
-    ds = StreamingDataset(pt_index, batch_size=BATCH_SIZE, max_seq_len=MAX_SEQ_LEN)
+    ds = StreamingDataset(pt_index, batch_size=BATCH_SIZE, max_seq_len=MAX_SEQ_LEN, seed=7)
     dl = MegadataDataLoader(ds, num_workers=2, multiprocessing_context="spawn")
     try:
         dl.load_state_dict({"num_batches_yielded": 2, "dataset": st,
@@ -398,7 +398,7 @@ def test_p0_2_spawn_drop_warning_dedup_and_granularity(pt_index):
         next(it)
     st = engine.state_dict()
 
-    ds = StreamingDataset(pt_index, batch_size=BATCH_SIZE, max_seq_len=MAX_SEQ_LEN)
+    ds = StreamingDataset(pt_index, batch_size=BATCH_SIZE, max_seq_len=MAX_SEQ_LEN, seed=7)
     dl = MegadataDataLoader(ds, num_workers=0)
     try:
         dl.load_state_dict({"num_batches_yielded": 2, "dataset": st,

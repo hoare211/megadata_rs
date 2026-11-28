@@ -628,25 +628,22 @@ mod tests {
         // row_lens = 行有效长度
         assert_eq!(b.row_lens, vec![18]);
         // image 段 token range [5..13)：labels 全 -100（image_label）
-        for i in 5..13 {
-            assert_eq!(b.labels[i], -100, "image token at {i} must be -100");
+        for (i, label) in b.labels[5..13].iter().enumerate() {
+            assert_eq!(*label, -100, "image token at {} must be -100", i + 5);
         }
         // text 段 labels = encoder 提供的 (100)
-        for i in 0..5 {
-            assert_eq!(
-                b.labels[i], 100,
-                "text token at {i} must keep encoder label"
-            );
+        for (i, label) in b.labels[..5].iter().enumerate() {
+            assert_eq!(*label, 100, "text token at {i} must keep encoder label");
         }
         // padding 位 -100
-        for i in 18..32 {
-            assert_eq!(b.labels[i], -100);
+        for label in &b.labels[18..32] {
+            assert_eq!(*label, -100);
         }
         // loss_weights：image 段 0.0、text 段 1.0、padding 0.0
         let lw = &b.loss_weights;
         assert_eq!(lw.len(), 32 * 2);
-        assert_eq!(&lw[5 * 2..13 * 2], &[0x00u8, 0x00].repeat(8)); // image=0.0
-        assert_eq!(&lw[0..5 * 2], &[0x00u8, 0x3C].repeat(5)); // text=1.0
+        assert_eq!(&lw[5 * 2..13 * 2], &[0x00, 0x00].repeat(8)); // image=0.0
+        assert_eq!(&lw[0..5 * 2], &[0x00, 0x3C].repeat(5)); // text=1.0
         // 可追溯链：一条 image record，sample_id/seg_order 与 segment 对应
         assert_eq!(vb.image_records.len(), 1);
         let rec = &vb.image_records[0];

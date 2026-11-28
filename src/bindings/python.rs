@@ -1,3 +1,5 @@
+// /home/hoare/projects/mega/megadata_rs/src/bindings/python.rs
+
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -126,8 +128,29 @@ fn set_mm_images(py: Python, dict: &Bound<'_, PyDict>, images: Vec<MmImageEntry>
 ///
 /// `blob_ref` 是纯数据（跨 FFI 无所有权问题）；读取端无需跨 rec/跨 shard 二次
 /// 查找（`offset/len` 自足定位）。
-fn set_mm_videos(py: Python, dict: &Bound<'_, PyDict>, videos: Vec<MmVideoEntry>) -> PyResult<()> {
+fn set_mm_videos(
+    py: Python,
+    dict: &Bound<'_, PyDict>,
+    videos: Vec<MmVideoEntry>,
+    video_ref: Option<&std::sync::Arc<crate::runtime::video_ref::VideoRefHeader>>,
+) -> PyResult<()> {
     use pyo3::types::PyList;
+    // A6：批次内共享同一个引用头对象（每条视频条目与 batch 顶层都指向它）。
+    let ref_obj = match video_ref {
+        Some(header) => {
+            let d = PyDict::new(py);
+            d.set_item("v", header.v)?;
+            d.set_item("dataset", &header.dataset_id)?;
+            d.set_item("index", &header.index)?;
+            d.set_item("shard", &header.shard)?;
+            d.set_item("generation", &header.generation)?;
+            d.set_item("blob_len", header.blob_len)?;
+            d.set_item("pid", header.pid)?;
+            dict.set_item("_video_ref", &d)?;
+            Some(d)
+        }
+        None => None,
+    };
     let list = PyList::empty(py);
     for e in videos {
         let d = PyDict::new(py);
@@ -141,6 +164,9 @@ fn set_mm_videos(py: Python, dict: &Bound<'_, PyDict>, videos: Vec<MmVideoEntry>
         d.set_item("start_ms", e.start_ms)?;
         let (store_id, offset, len) = e.blob_ref;
         d.set_item("blob_ref", (store_id, offset, len))?;
+        if let Some(reference) = &ref_obj {
+            d.set_item("video_ref", reference)?;
+        }
         list.append(d)?;
     }
     dict.set_item("videos", list)?;
@@ -658,12 +684,14 @@ pub struct PyRustStreamReader {
 
 #[pymethods]
 impl PyRustStreamReader {
+    /// video_ondemand_bytes_limit=None preserves the process budget; explicit 0
+    /// disables the limit. The latest explicit reader limit or process setter wins.
     #[new]
     #[pyo3(signature = (index_path, batch_size, max_seq_len, world_size, rank, seed,
                         num_workers=0, worker_id=0, shuffle=false,
                         partition="round_robin", shard_order="random",
                         num_canonical_nodes=0, predownload=0,
-                        prefetch_bytes_limit=0, video_ondemand_bytes_limit=0, align=false))]
+                        prefetch_bytes_limit=0, video_ondemand_bytes_limit=None, align=false))]
     pub fn new(
         py: Python,
         index_path: String,
@@ -680,7 +708,7 @@ impl PyRustStreamReader {
         num_canonical_nodes: usize,
         predownload: usize,
         prefetch_bytes_limit: u64,
-        video_ondemand_bytes_limit: u64,
+        video_ondemand_bytes_limit: Option<u64>,
         align: bool,
     ) -> PyResult<Self> {
         let inner = py.detach(|| {
@@ -695,12 +723,12 @@ impl PyRustStreamReader {
                 // P1-T5（D8）：预取字节预算（0 = 不限 = 历史行为）；机制先在
                 // Rust 侧落地，Python 训练侧按需透传。
                 prefetch_bytes_limit,
-                // P3b（D8）：video blob 按需读字节上限（0 = 不限）
-                video_ondemand_bytes_limit,
+                // Python 的可选预算由独立构造参数传递，保留显式 0。
+                video_ondemand_bytes_limit: 0,
                 // P3c：三模态对齐视图请求
                 align,
             };
-            StreamReader::with_options(
+            StreamReader::with_options_and_video_ondemand_limit(
                 &index_path,
                 batch_size,
                 max_seq_len,
@@ -708,6 +736,7 @@ impl PyRustStreamReader {
                 rank,
                 seed,
                 options,
+                video_ondemand_bytes_limit,
             )
             .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))
         })?;
@@ -769,6 +798,7 @@ impl PyRustStreamReader {
                             videos,
                             av_align,
                             video_pin,
+                            video_ref,
                         } => {
                             let capsule = vec_to_dlpack_capsule(
                                 py,
@@ -791,9 +821,10 @@ impl PyRustStreamReader {
                             if let Some(images) = images {
                                 set_mm_images(py, &dict, images)?;
                             }
-                            // P3b：video 记录（字节延迟；blob_ref 按需读）
+                            // P3b / A6：video 记录（字节延迟；同进程 blob_ref，
+                            // 跨进程按共享引用头重新定位）
                             if let Some(videos) = videos {
-                                set_mm_videos(py, &dict, videos)?;
+                                set_mm_videos(py, &dict, videos, video_ref.as_ref())?;
                             }
                             // P1-2：pin 随返回的 batch dict 存活（Python 侧 GC 时归还）
                             set_video_pin(py, &dict, video_pin)?;
@@ -888,7 +919,7 @@ impl PyRustStreamMixer {
                     predownload,
                     // 同单流：P1 暂不透出（0 = 不限）。
                     prefetch_bytes_limit: 0,
-                    // P3b：video 按需读上限（mixer 路径同样登记全局单例）
+                    // 混流子 reader 继承接收进程已配置的视频预算。
                     video_ondemand_bytes_limit: 0,
                     // P3c：mixer 路径一期不请求对齐（缺省不出现 = 旧 trainer 零影响）
                     align: false,
@@ -973,6 +1004,7 @@ impl PyRustStreamMixer {
                             videos,
                             av_align,
                             video_pin,
+                            video_ref,
                         } => {
                             let capsule = vec_to_dlpack_capsule(
                                 py,
@@ -995,9 +1027,10 @@ impl PyRustStreamMixer {
                             if let Some(images) = images {
                                 set_mm_images(py, &dict, images)?;
                             }
-                            // P3b：video 记录（字节延迟；blob_ref 按需读）
+                            // P3b / A6：video 记录（字节延迟；同进程 blob_ref，
+                            // 跨进程按共享引用头重新定位）
                             if let Some(videos) = videos {
-                                set_mm_videos(py, &dict, videos)?;
+                                set_mm_videos(py, &dict, videos, video_ref.as_ref())?;
                             }
                             // P1-2：pin 随返回的 batch dict 存活（Python 侧 GC 时归还）
                             set_video_pin(py, &dict, video_pin)?;
@@ -1179,7 +1212,8 @@ fn plan_shard_sequence(
 /// 活跃读头时回答问题。
 #[pyfunction]
 #[pyo3(signature = (index_path, epoch, world_size, rank, num_workers=0, worker_id=0,
-                    seed=42, partition="round_robin", num_canonical_nodes=0))]
+                    seed=42, partition="round_robin", num_canonical_nodes=0,
+                    shard_order="random"))]
 fn epoch_total_batches(
     py: Python,
     index_path: String,
@@ -1191,8 +1225,13 @@ fn epoch_total_batches(
     seed: u64,
     partition: &str,
     num_canonical_nodes: usize,
+    shard_order: &str,
 ) -> PyResult<u64> {
     let algo = PartitionAlgo::parse(partition)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    // R10：查询必须与真实 reader 使用同一 shard 访问顺序；否则 sequential 配置下
+    // 每个 worker 分到的 shard 集合不同，`len()`/剩余长度会与实际产出不一致。
+    let order = ShardOrder::parse(shard_order)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
     py.detach(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1207,7 +1246,8 @@ fn epoch_total_batches(
         if num_canonical_nodes > 0 {
             world.num_canonical_nodes = Some(num_canonical_nodes);
         }
-        let sampler = DistributedSampler::with_world(world, rank, worker_id, seed, algo);
+        let sampler = DistributedSampler::with_world(world, rank, worker_id, seed, algo)
+            .with_shard_order(order);
         Ok(sampler
             .get_my_shards(&manifest, epoch)
             .iter()
@@ -1576,9 +1616,67 @@ fn read_vid_blob(py: Python<'_>, store_id: u64, offset: u64, len: u32) -> PyResu
     let data = py.detach(move || {
         crate::runtime::video_blob::VideoBlobStore::global()
             .read_tracked(store_id, offset, len as u64)
+            .map_err(|e| {
+                // A6：保留错误种类——Python 侧只在「本地句柄不存在」时回退到
+                // 跨进程引用，`InvalidData`（越界/损坏）必须直接抛出。
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    pyo3::exceptions::PyFileNotFoundError::new_err(e.to_string())
+                } else {
+                    pyo3::exceptions::PyIOError::new_err(e.to_string())
+                }
+            })
+    })?;
+    bytes_to_dlpack_capsule(py, data, U8_DTYPE, vec![len as i64], vec![1])
+}
+
+/// **A6**：按跨进程引用头读取一条 video blob。
+///
+/// `dataset/index/shard/generation/blob_len` 来自 batch dict 的 `_video_ref`
+/// （或条目上的 `video_ref`）。校验与重新定位在
+/// [`crate::runtime::video_ref::read_video_ref`] 内完成：数据集身份、shard、
+/// 代际、文件长度、区间全部通过后才分配缓冲。
+///
+/// 返回值与 [`read_vid_blob`] 相同：per-clip Owned DLPack capsule。
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn read_vid_blob_ref(
+    py: Python<'_>,
+    dataset: String,
+    index: String,
+    shard: String,
+    generation: String,
+    blob_len: u64,
+    offset: u64,
+    len: u64,
+) -> PyResult<Py<PyAny>> {
+    use crate::runtime::ffi_dlpack::{DLDataType, bytes_to_dlpack_capsule};
+    const U8_DTYPE: DLDataType = DLDataType {
+        code: 1,
+        bits: 8,
+        lanes: 1,
+    }; // 1=UInt
+    let header = crate::runtime::video_ref::VideoRefHeader {
+        v: crate::runtime::video_ref::VIDEO_REF_VERSION,
+        dataset_id: dataset,
+        index,
+        shard,
+        generation,
+        blob_len,
+        pid: 0, // 接收进程：pid 只用于产生侧快速路径判定，此处不参与解析
+    };
+    let data = py.detach(move || {
+        crate::runtime::video_ref::read_video_ref(&header, offset, len)
             .map_err(pyo3::exceptions::PyIOError::new_err)
     })?;
     bytes_to_dlpack_capsule(py, data, U8_DTYPE, vec![len as i64], vec![1])
+}
+
+/// Configure the receiving process's shared local/reference video read budget.
+/// Zero is unlimited. The latest setter or explicit reader limit wins;
+/// default readers and mixers preserve the current process budget.
+#[pyfunction]
+fn set_video_ondemand_bytes_limit(limit: u64) {
+    crate::runtime::video_blob::VideoBlobStore::global().set_ondemand_limit(limit);
 }
 
 /// `debug_read_samples` 的返回聚合（纯 Rust，跨 detach 边界传递）。
@@ -1604,6 +1702,11 @@ struct DebugSummary {
 #[pymodule]
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = tracing_subscriber::fmt().with_target(false).try_init();
+    let build_info = PyDict::new(m.py());
+    build_info.set_item("source_commit", env!("MEGADATA_SOURCE_COMMIT"))?;
+    build_info.set_item("source_dirty", env!("MEGADATA_SOURCE_DIRTY") != "false")?;
+    build_info.set_item("bbpe_source", env!("MEGADATA_BBPE_SOURCE"))?;
+    m.add("__build_info__", build_info)?;
 
     m.add_class::<PyDataBuilder>()?;
     m.add_class::<PyRustStreamReader>()?;
@@ -1614,6 +1717,8 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(read_manifest_json, m)?)?;
     m.add_function(wrap_pyfunction!(debug_read_samples, m)?)?;
     m.add_function(wrap_pyfunction!(read_vid_blob, m)?)?;
+    m.add_function(wrap_pyfunction!(read_vid_blob_ref, m)?)?;
+    m.add_function(wrap_pyfunction!(set_video_ondemand_bytes_limit, m)?)?;
 
     // manifest 版本白名单（唯一事实源在 `builder::metadata`）：`megadata.validate`
     // 从这里读，避免 Python 侧手抄第二份、改 Rust 写入端后静默漂移。
@@ -1778,8 +1883,8 @@ mod tests {
     /// P4-1（评审）：`parse_field_map_dict` 默认值补齐 + 覆盖 + timestamp_field。
     #[test]
     fn parse_field_map_dict_defaults_and_overrides() {
-        pyo3::prepare_freethreaded_python();
-        Python::with_gil(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             // 空 dict → 全默认值（含 parquet 列名，P4-2）
             let d = PyDict::new(py);
             let fm = parse_field_map_dict(&d).unwrap();
@@ -1802,8 +1907,8 @@ mod tests {
     /// P4-1（评审）：类型错误 → PyTypeError。
     #[test]
     fn parse_field_map_dict_type_error() {
-        pyo3::prepare_freethreaded_python();
-        Python::with_gil(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let d = PyDict::new(py);
             d.set_item("image_fields", 42i64).unwrap(); // 非列表
             assert!(parse_field_map_dict(&d).is_err());

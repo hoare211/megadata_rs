@@ -5,7 +5,7 @@
 ## 开发环境
 
 ```bash
-# Rust 1.85+（edition 2024）、Python 3.8+、maturin
+# Rust 1.88+（edition 2024）、Python 3.8+、maturin
 uv venv --python 3.12 .venv
 env -u CONDA_PREFIX VIRTUAL_ENV=$PWD/.venv uv pip install maturin "torch>=2.0" "pyarrow>=14" \
     pytest "moto[server]>=5" zstandard numpy ruff tokenizers
@@ -20,9 +20,9 @@ env -u CONDA_PREFIX VIRTUAL_ENV=$PWD/.venv maturin develop --release
 
 ```bash
 uvx ruff check python/ tests/ tools/
-cargo clippy --all-targets -p megadata_rs -- -D warnings
-cargo test --lib -- --skip fuzz_document_aware
-.venv/bin/python -m pytest tests/
+cargo clippy --locked --all-targets -p megadata_rs -- -D warnings
+cargo test --locked --lib -- --skip fuzz_document_aware
+.venv/bin/python tools/test_gate.py
 python3 tools/docs_lint.py check
 ```
 

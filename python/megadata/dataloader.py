@@ -1,6 +1,6 @@
 # python/megadata/dataloader.py
 """
-megadata Python 接口协议 **v3**（完全重置；v1/v2 的迁移映射见仓库根 `MIGRATION.md`）。
+megadata Python 接口协议 **v3**（迁移见 `MIGRATION.md`，使用说明见 `docs/guide/使用指南.md` §4）。
 
 协议要点：
 - **D1 epoch-per-iter**：一次 `__iter__` = 恰好一个 epoch；`num_epochs` 已移除，

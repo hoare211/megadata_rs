@@ -1,6 +1,7 @@
 //! 多模态 sidecar 写入（P1-T2，格式冻结基线 v1.4）。
 //!
-//! 字节布局契约以本模块文档 + `tests/test_mm_p1_sidecar.py` 的独立实现断言为准，
+//! 格式契约由 manifest schema 与读取端校验共同定义；
+//! 公开使用说明见 `docs/guide/使用指南.md` §4.10，
 //! 本模块实现图像模态（P1）+ 音频模态（P3a：`AudioSidecarWriter`，aud/vid 布局
 //! 一次到位冻结；vid 布局已冻结、P3b 才落地，mm_cu 的 vid 计数位恒 0）。
 //!

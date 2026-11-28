@@ -33,6 +33,7 @@ from megadata._rust import (
     RustStreamReader, RustStreamMixer,
     epoch_total_batches as _epoch_total_batches,
     read_vid_blob as _read_vid_blob,
+    read_vid_blob_ref as _read_vid_blob_ref,
 )
 from megadata._signals import MegadataInterrupted, _ACTIVE_INSTANCES, _register
 from megadata._topology import (
@@ -197,16 +198,48 @@ def _safe_from_dlpack(obj):
     return _torch_from_dlpack(obj)
 
 
+def _video_ref_enabled() -> bool:
+    """A6 kill switch：`MEGADATA_VIDEO_REF=0` 关闭跨进程引用（单进程不受影响）。"""
+    return os.environ.get("MEGADATA_VIDEO_REF", "1").strip().lower() not in ("0", "false", "no")
+
+
+def _read_via_ref(entry: Dict[str, Any], ref: Dict[str, Any]):
+    if not _video_ref_enabled():
+        raise RuntimeError(
+            "cross-process video blob references are disabled by MEGADATA_VIDEO_REF=0; "
+            "use num_workers=0, or materialize video blobs inside the worker before returning the batch"
+        )
+    if int(ref.get("v", -1)) != 1:
+        raise ValueError(f"unsupported video reference version: {ref.get('v')!r}")
+    return _safe_from_dlpack(_read_vid_blob_ref(
+        str(ref["dataset"]), str(ref["index"]), str(ref["shard"]), str(ref["generation"]),
+        int(ref["blob_len"]), int(entry["blob_ref"][1]), int(entry["blob_ref"][2]),
+    ))
+
+
 def read_video_blob(entry: Dict[str, Any]):
     """按需读一条 video 记录的 blob 字节（P3b；D8 "video blob 不进预取窗口"）。
 
     `entry` 是 batch dict ``videos`` 的条目（含 ``blob_ref=(store_id, offset,
-    len)``）；字节经 FFI ``read_vid_blob`` 在 collate 时点读取，返回 per-clip
-    Owned DLPack tensor（所有权转移，copy_count=0）。shard 已切换（seek/新
-    epoch）后旧条目的 blob_ref 会 fail-fast——需重新取 batch。
+    len)``）；字节经 FFI 在 collate 时点读取，返回 per-clip Owned DLPack tensor
+    （所有权转移，copy_count=0）。
+
+    A6：条目可能来自另一个进程（DataLoader worker）。`video_ref` 的 ``pid``
+    与本进程一致时走 ``store_id`` 快速路径；否则（或本地句柄已被回收时）按
+    ``dataset + shard + generation`` 重新定位并校验。跨进程路径的失败不会
+    静默返回空字节。
     """
+    ref = entry.get("video_ref")
+    pid = os.getpid()
+    if ref is not None and int(ref.get("pid", -1)) != pid:
+        return _read_via_ref(entry, ref)
     store_id, offset, length = entry["blob_ref"]
-    return _safe_from_dlpack(_read_vid_blob(store_id, offset, length))
+    try:
+        return _safe_from_dlpack(_read_vid_blob(store_id, offset, length))
+    except FileNotFoundError:
+        if ref is None:
+            raise
+        return _read_via_ref(entry, ref)
 
 
 # ============================================================
@@ -243,6 +276,35 @@ def _unpack_arrow_zero_copy(pyarrow_batch: pa.RecordBatch) -> Dict[str, torch.Te
     return batch_tensors
 
 
+class _VideoPinGuard:
+    """`_video_pin` 的保活包装（R06 / A6）。
+
+    本进程内直接持有 Rust 的 ``_VideoBlobPin``；跨进程序列化时降级为**只带
+    引用头**的惰性 guard（接收进程没有本地 pin，读取走引用解析）。没有引用
+    头的旧生产者仍拒绝序列化。
+    """
+
+    __slots__ = ("_pin", "_ref")
+
+    def __init__(self, pin, ref: Optional[Dict[str, Any]] = None):
+        self._pin = pin
+        self._ref = ref
+
+    def __reduce__(self):
+        if self._ref is None:
+            raise TypeError(
+                "video blob references are process-local and cannot be serialized; use num_workers=0, "
+                "or materialize video blobs inside the worker collate_fn and remove videos/blob_ref "
+                "and _video_pin before returning the batch"
+            )
+        return (_video_pin_guard_from_ref, (dict(self._ref),))
+
+
+def _video_pin_guard_from_ref(ref: Dict[str, Any]) -> "_VideoPinGuard":
+    """反序列化入口：接收进程只保留引用头，不持有本地 pin。"""
+    return _VideoPinGuard(None, ref)
+
+
 def _convert_raw_batch(raw_dict: Dict[str, Any], fmt: Optional[str] = None) -> Dict[str, Any]:
     """Rust 返回的 capsule/arrow dict → tensor dict（零拷贝；cu_seqlens 为 int32 tensor）。
 
@@ -265,9 +327,19 @@ def _convert_raw_batch(raw_dict: Dict[str, Any], fmt: Optional[str] = None) -> D
         if raw_dict.get("images") is not None:
             batch["images"] = raw_dict["images"]
         # 多模态视频 sidecar（P3b）：条目 list[dict]（**不含字节**——blob_ref
-        # 按需读；D8 "video blob 不进预取窗口"的引擎层形态）
+        # 按需读；D8 "video blob 不进预取窗口"的引擎层形态）。A6：条目另带
+        # `video_ref`（批次内共享对象），跨进程可按它重新定位。
         if raw_dict.get("videos") is not None:
             batch["videos"] = raw_dict["videos"]
+        if raw_dict.get("_video_ref") is not None:
+            batch["_video_ref"] = raw_dict["_video_ref"]
+        # R06/A6：`_video_pin` 是 Rust 侧 blob store 的 RAII 引用，挂在原始 raw
+        # dict 上。转换后必须随公共 batch 一起存活——否则原 dict 释放后 pin
+        # 消失，仍持有合法 batch 的调用方按需读视频会拿到 NotFound。跨 worker
+        # 序列化时降级为「只带引用头」的惰性 guard（A6），不再直接拒绝。
+        if "_video_pin" in raw_dict:
+            batch["_video_pin"] = _VideoPinGuard(
+                raw_dict["_video_pin"], raw_dict.get("_video_ref"))
         # 三模态对齐视图（P3c）：条目 list[dict]（每窗口一条；请求 align 才有）
         if raw_dict.get("av_align") is not None:
             batch["av_align"] = raw_dict["av_align"]
@@ -518,6 +590,9 @@ class _EngineBase:
         return {
             "schema": SCHEMA_VERSION,
             "seed": self._seed,
+            # R05：shuffle 决定 batch 级置换表，必须与游标一起进入快照契约；
+            # 缺失时恢复会静默把旧游标应用到新排列上。
+            "shuffle": bool(self._shuffle),
             # 拷贝：避免调用方改 state 时把 loader 自己的指纹也改掉（指纹校验会失效）
             "manifest_fingerprint": dict(self._fingerprint),
             "topology": {
@@ -531,6 +606,57 @@ class _EngineBase:
                 "worker_id": self._worker_dims[1] if self._worker_dims else 0,
             },
         }
+
+    def _require_read_order_match(self, state: Dict[str, Any]) -> None:
+        """R05：恢复前校验决定读序的参数（seed / shuffle）。
+
+        游标 `(epoch, in_epoch)` 只在"同一排列"里有意义：seed 决定置换表，
+        shuffle 决定有没有置换表。二者不一致时继续恢复会静默重复/漏读，
+        因此必须响亮拒绝（需要换读序就重建 loader 并从头开始）。
+        """
+        snap_seed = state.get("seed")
+        if snap_seed is None:
+            raise ValueError(
+                "incompatible state_dict: missing 'seed', so the read order cannot be verified "
+                "(refusing to resume onto a potentially different permutation)"
+            )
+        if int(snap_seed) != self._seed:
+            raise ValueError(
+                f"seed mismatch: snapshot seed={snap_seed}, current loader seed={self._seed}. "
+                "The cursor (epoch, in_epoch) refers to a permutation built from the snapshot seed, "
+                "so resuming would repeat or skip data. Rebuild the loader with seed="
+                f"{snap_seed}, or start from scratch with the current seed."
+            )
+        if "shuffle" not in state:
+            raise ValueError(
+                "incompatible state_dict: missing 'shuffle', so the read order cannot be verified "
+                "(refusing to resume onto a potentially different permutation)"
+            )
+        snap_shuffle = bool(state["shuffle"])
+        if snap_shuffle != bool(self._shuffle):
+            raise ValueError(
+                f"shuffle mismatch: snapshot shuffle={snap_shuffle}, current loader shuffle={self._shuffle}. "
+                "The cursor (epoch, in_epoch) refers to a permutation (or sequential order) that no longer "
+                "matches; resuming would repeat or skip data. Rebuild the loader with the snapshot's "
+                "shuffle setting, or start from scratch."
+            )
+        topology = state.get("topology", {})
+        num_workers, worker_id = _detect_workers()
+        current = {
+            "world_size": self._world_size,
+            "rank": self._rank,
+            "partition": self._partition,
+            "shard_order": self._shard_order,
+            "num_canonical_nodes": self._num_canonical_nodes,
+            "num_workers": num_workers,
+            "worker_id": worker_id,
+        }
+        for key, value in current.items():
+            if key not in topology or topology[key] != value:
+                raise ValueError(
+                    f"read-order topology mismatch for {key}: snapshot={topology.get(key)!r}, "
+                    f"current={value!r}; exact resume requires matching read-order parameters"
+                )
 
     @staticmethod
     def _require_schema(state: Dict[str, Any]) -> None:
@@ -546,21 +672,7 @@ class _EngineBase:
 # 1. BatchStream：单源流式（epoch-per-iter）
 # ============================================================
 class BatchStream(_EngineBase):
-    """Single-source streaming loader — the main training loop entry point.
-
-    One ``for`` loop is exactly one epoch; the batch permutation is derived from
-    ``(seed, epoch)``, so iteration order is reproducible across processes and
-    across restarts.::
-
-        loader = BatchStream("out/sft/index.json", batch_size=16, max_seq_len=8192,
-                             world_size=8, rank=rank)
-        for batch in loader:
-            train_step(batch)
-
-    Shards are assigned deterministically from ``(seed, epoch, topology)``; do not
-    wrap this in ``torch.utils.data.DistributedSampler``.
-
-    单源流式加载器（训练主力）。
+    """单源流式加载器（训练主力）。
 
     ```python
     for epoch in range(3):        # 轮数谁用谁数
@@ -734,6 +846,7 @@ class BatchStream(_EngineBase):
             self._index_json_path, int(epoch), self._world_size, self._rank,
             int(num_workers), int(worker_id), self._seed, self._partition,
             int(self._num_canonical_nodes or 0),
+            shard_order=self._shard_order,
         ))
 
     def _epoch_total_for(self, epoch: int) -> int:
@@ -794,19 +907,6 @@ class BatchStream(_EngineBase):
         return self._epoch, pos
 
     def state_dict(self) -> Dict[str, Any]:
-        """Return an O(1)-restorable snapshot of the reading position.
-
-        The snapshot is tiny (a few dozen bytes): ``schema`` / ``seed`` / ``epoch``
-        / ``in_epoch_pos`` / ``manifest_fingerprint`` / ``topology``. The batch
-        permutation is recomputed from ``(seed, epoch)`` instead of being stored.
-
-        Returns:
-            dict: JSON-serialisable state, safe to ``torch.save`` inside a checkpoint.
-
-        Note:
-            When the cursor sits at the end of an epoch, the snapshot normalises to
-            ``(epoch + 1, 0)`` so restoring never seeks past the end.
-        """
         self._ensure_open()
         state = self._base_state()
         epoch, pos = self._next_position()
@@ -817,25 +917,11 @@ class BatchStream(_EngineBase):
         return state
 
     def load_state_dict(self, state: Dict[str, Any]) -> None:
-        """Restore a snapshot produced by :meth:`state_dict`.
-
-        The next ``next()`` call yields the batch right after the checkpointed
-        position; stale prefetches are discarded. The snapshot's ``epoch``
-        overrides the constructor argument.
-
-        Args:
-            state: dict previously returned by ``state_dict()``.
-
-        Raises:
-            RuntimeError: called while an iteration session is active, or the
-                snapshot schema is newer than this build.
-            ValueError: manifest fingerprint or topology mismatch (the dataset was
-                rebuilt or the world topology changed under a non-elastic setup).
-        """
         self._ensure_open()
         if self._active_session:
             raise RuntimeError("cannot load_state_dict during an active iteration session: effect ordering would be undefined (fail loudly rather than leave silent ambiguity)")
         self._require_schema(state)
+        self._require_read_order_match(state)
         _check_fingerprint(state.get("manifest_fingerprint", {}), self._fingerprint)
         self._ensure_reader()
         _warn_if_topology_changed(
@@ -871,22 +957,7 @@ class BatchStream(_EngineBase):
 # 2. MixBatchStream：多源加权混采（双模式轮长）
 # ============================================================
 class MixBatchStream(_EngineBase):
-    """Multi-source weighted mixer (heterogeneous PT/SFT, curriculum, annealing).
-
-    Two epoch-length modes:
-
-    - ``steps_per_epoch=None`` (natural): the epoch ends when any sampled
-      substream is exhausted; ``len()`` is an upper bound. Under DDP this mode
-      requires ``steps_per_epoch`` — construction performs a
-      communication-free safety check, and ``verify_ddp_consistency()`` gives a
-      definitive collective answer.
-    - ``steps_per_epoch=N`` (deterministic): exactly N batches, substreams wrap.
-
-    Weights come from exactly one source: explicit ``weights=``, a ``weight`` key
-    in each config, or automatic sizing by ``weight_basis``
-    (``"total_tokens"`` default / ``"text_tokens"`` / ``"samples"``).
-
-    多源加权混采加载器（PT/SFT 异构、课程学习/退火）。
+    """多源加权混采加载器（PT/SFT 异构、课程学习/退火）。
 
     两种轮长模式（OD1'）：
     - `steps_per_epoch=None`（自然模式）：被采样的子流耗尽即本轮结束；`len()` 是上界。
@@ -1432,16 +1503,7 @@ class MixBatchStream(_EngineBase):
 
     # ---- P5 ----
     def state_dict(self) -> Dict[str, Any]:
-        """Snapshot the mixer state (small, O(1) to restore).
-
-        Contains the base stream snapshot plus ``weights`` (effective),
-        ``base_weights`` / ``temperature`` (so annealing resumes without drift),
-        ``steps_yielded``, per-substream cursors and the PRNG ``rng_word_pos``.
-
-        Returns:
-            dict: JSON-serialisable state, safe to ``torch.save``.
-
-        快照。
+        """快照。
 
         `weights` 为**生效权重**（兼容既有消费方）；`base_weights` + `temperature`
         为 A2 的意图层与算子层（续训后退火口径不漂移，旧快照按 `weights` 当 base 兜底）。
@@ -1464,6 +1526,7 @@ class MixBatchStream(_EngineBase):
         if self._active_session:
             raise RuntimeError("cannot load_state_dict during an active iteration session")
         self._require_schema(state)
+        self._require_read_order_match(state)
         _check_fingerprint(state.get("manifest_fingerprint", {}), self._fingerprint)
         mixer = self._ensure_mixer()
         _warn_if_topology_changed(

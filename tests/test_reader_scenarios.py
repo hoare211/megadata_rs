@@ -631,3 +631,68 @@ def test_random_access_respects_world_size(pt_index):
                                          max_seq_len=MAX_SEQ_LEN, world_size=2, rank=rank)
         seen.append({batch_key(reader.get_batch(i)) for i in range(len(reader))})
     assert not (seen[0] & seen[1]), "两个 rank 的随机访问集合重叠"
+
+
+# ==============================================================================
+# A10：不等长分片下，轮长查询与实际产出一致
+# ==============================================================================
+@pytest.fixture(scope="module")
+def uneven_pt_index(tmp_path_factory):
+    """构造末尾 shard 更短的 PT 数据集（验证 R10 的 shard_order 透传）。"""
+    base = tmp_path_factory.mktemp("rd_uneven")
+    for n_docs in (50, 60, 70, 80, 90, 100):
+        idx = build_dataset(str(base / f"pt_{n_docs}"), pt_records(n_docs), "pt",
+                            batches_per_shard=3, compression="zstd")
+        with open(idx, encoding="utf-8") as f:
+            manifest = json.load(f)
+        counts = [int(s["num_batches"]) for s in manifest["shards"]]
+        if len(counts) >= 3 and len(set(counts)) > 1:
+            return idx
+    pytest.fail("未能构造出不等长分片数据集（所有 shard 长度相同）")
+
+
+def _query_epoch_total(index, *, world_size, rank, num_workers, worker_id, shard_order):
+    from megadata._rust import epoch_total_batches as query
+
+    return int(query(index, 0, world_size, rank, num_workers, worker_id,
+                     seed=7, partition="round_robin", num_canonical_nodes=0,
+                     shard_order=shard_order))
+
+
+@pytest.mark.parametrize("shard_order", ["sequential", "random"])
+@pytest.mark.parametrize("world_size,rank", [(1, 0), (2, 0), (2, 1)])
+def test_epoch_total_batches_matches_actual_uneven_shards(uneven_pt_index, shard_order,
+                                                          world_size, rank):
+    """R10/A10：不等长分片 + sequential/random 下，`len()` 必须等于实际产出。"""
+    from megadata import BatchStream
+
+    loader = BatchStream(index_json_path=uneven_pt_index, batch_size=BATCH_SIZE,
+                         max_seq_len=MAX_SEQ_LEN, world_size=world_size, rank=rank,
+                         seed=7, shuffle=False, shard_order=shard_order)
+    queried = len(loader)
+    actual = sum(1 for _ in loader)
+    assert queried == actual, (
+        f"{shard_order=} {world_size=} {rank=}：查询轮长 {queried} != 实际产出 {actual}")
+
+
+@pytest.mark.parametrize("shard_order", ["sequential", "random"])
+def test_epoch_total_batches_sums_over_dataloader_workers(uneven_pt_index, shard_order):
+    """R10/A10：多 worker 下，各 worker 查询值之和必须等于实际总产出。"""
+    from megadata import MegadataDataLoader, StreamingDataset
+
+    ds = StreamingDataset(index_json_path=uneven_pt_index, batch_size=BATCH_SIZE,
+                          max_seq_len=MAX_SEQ_LEN, world_size=1, rank=0,
+                          seed=7, shuffle=False, shard_order=shard_order)
+    expected = sum(
+        _query_epoch_total(uneven_pt_index, world_size=1, rank=0, num_workers=2,
+                           worker_id=worker_id, shard_order=shard_order)
+        for worker_id in (0, 1)
+    )
+    actual = sum(1 for _ in MegadataDataLoader(ds, num_workers=2))
+    assert actual == expected, (
+        f"{shard_order=}：两 worker 查询之和 {expected} != DataLoader 实际产出 {actual}")
+
+    with open(uneven_pt_index, encoding="utf-8") as f:
+        manifest = json.load(f)
+    assert actual == sum(int(s["num_batches"]) for s in manifest["shards"]), \
+        "两 worker 合计应覆盖全部 batch（无重不漏）"

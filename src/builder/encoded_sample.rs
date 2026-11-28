@@ -881,7 +881,7 @@ mod tests {
             token_seq: vec![7; 10],
             segment_table: vec![text_seg(0, 0, 3), audio_seg(1, 3, 7), text_seg(2, 7, 10)],
             labels: vec![100; 10],
-            loss_weights: Some([0x00u8, 0x3C].repeat(10)), // 全 1.0
+            loss_weights: Some([0x00, 0x3C].repeat(10)), // 全 1.0
             stats: EncodedStats::default(),
             media_refs: vec![],
         };

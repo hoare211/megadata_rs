@@ -1,7 +1,8 @@
 # python/megadata/modality_adapter.py
 """多模态 P2：vlm 模态编码回调的参考实现（Rust `PyModalityEncoder` 契约的 Python 侧）。
 
-回调数据契约（与 Rust `sample_to_dict` / `encoded_sample_from_dict` 一一对应）：
+回调数据契约（与 Rust `sample_to_dict` / `encoded_sample_from_dict` 一一对应，
+公开使用说明见 `docs/guide/使用指南.md` §4.10）：
 
 - 输入 ``samples: list[dict]``，每项 = 一个 Sample::
 

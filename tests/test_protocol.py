@@ -1,8 +1,8 @@
 """
-megadata v3 协议矩阵测试（P1–P6 协议条目）。
+megadata v3 协议矩阵测试（迁移见 `MIGRATION.md`，使用说明见 `docs/guide/使用指南.md` §4）。
 
 与存量测试不同：本文件**不依赖 tokenizer**——用合成 PT 数据集（自写 index.json +
-shard) 直接驱动协议，因此任何环境都能跑。
+shard) 直接驱动协议，因此任何环境都能跑，且每条断言都对应方案的 P1–P6 条目。
 
 重点回归（评审发现 → 断言）：
 - B2：读满一轮后 `next` 必须返回 StopIteration，**不能自旋挂死**；

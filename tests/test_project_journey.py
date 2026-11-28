@@ -102,7 +102,6 @@ def sft_index(tmp_path_factory):
     return build_dataset(str(d / "sft"), sft_records(200), "sft", batches_per_shard=4)
 
 
-@pytest.mark.real_tokenizer
 def test_journey_2_sft_batch_contract(sft_index):
     """SFT batch 的用户可见契约：形状 / dtype / 掩码 / cu_seqlens 单调。"""
     batches = read_batches(sft_index)

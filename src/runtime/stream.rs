@@ -40,6 +40,9 @@ pub enum BatchData {
     ///   （RAII：随 batch drop 归还）。reader 切 shard/析构时注销只标记
     ///   retired，最后一个 pin 归还才真正关闭句柄——未消费 batch 的按需读
     ///   不会因代际切换拿到 NotFound。
+    /// - video_ref: **A6** 跨进程引用头（`dataset + index + shard + generation
+    ///   + blob_len + pid`）。同进程仍走 `blob_ref` 快速路径；跨进程按该头
+    ///   重新定位并校验。`None` = 该 batch 无 video 条目。
     Memmap {
         input_ids: Vec<i32>,
         cu_seqlens: Vec<i32>,
@@ -50,6 +53,7 @@ pub enum BatchData {
         /// P3c：三模态对齐视图（请求 align 时；缺省不出现 = 旧 trainer 零影响）
         av_align: Option<Vec<AlignEntry>>,
         video_pin: Option<crate::runtime::video_blob::VideoBlobPin>,
+        video_ref: Option<std::sync::Arc<crate::runtime::video_ref::VideoRefHeader>>,
     },
 }
 
@@ -124,13 +128,25 @@ const POLL_TIMEOUT: Duration = Duration::from_millis(200);
 /// `Some`；`byte_cost` 是 D8 预算账单（send 时入账、取走时归还）。
 /// P3b：`videos` 为 `Some` 时必带 `video_pin`（P1-2：batch 存活期 pin 住
 /// `col_vid_blob` 句柄，防切 shard 后未消费 batch 按需读失败）。
+/// A6：video 元数据产出——条目、句柄 pin 与跨进程引用头。
+type VidRecordsMeta = (
+    Vec<MmVideoEntry>,
+    crate::runtime::video_blob::VideoBlobPin,
+    std::sync::Arc<crate::runtime::video_ref::VideoRefHeader>,
+);
+
+/// A6：同时必带 `VideoRefHeader`（跨进程重新定位与校验的权威身份）。
 type PtBatchData = (
     Vec<i32>,
     Vec<i32>,
     Option<Vec<i32>>,
     Option<Vec<u8>>,
     Option<Vec<MmImageEntry>>,
-    Option<(Vec<MmVideoEntry>, crate::runtime::video_blob::VideoBlobPin)>,
+    Option<(
+        Vec<MmVideoEntry>,
+        crate::runtime::video_blob::VideoBlobPin,
+        std::sync::Arc<crate::runtime::video_ref::VideoRefHeader>,
+    )>,
     Option<Vec<AlignEntry>>,
     u64,
 );
@@ -391,6 +407,7 @@ fn data_channel_capacity(predownload: usize) -> usize {
 const THROTTLE_TICK: Duration = Duration::from_millis(10);
 
 /// StreamReader 的扩展选项（Python 绑定以带默认值的参数透传）。
+/// Reader configuration; existing complete struct literals remain supported.
 #[derive(Debug, Clone)]
 pub struct StreamReaderOptions {
     /// 每 rank 的 DataLoader worker 数（worker 维度，避免多 worker 重复读同数据）
@@ -429,10 +446,13 @@ pub struct StreamReaderOptions {
     /// **P3b（D8）video 按需读字节上限**：collate 时点经 FFI 按需读
     /// `col_vid_blob` 的在途字节上限（video blob **不进预取窗口、不计
     /// prefetch_bytes_limit**——那是 D8 对视频 blob 的模态感知豁免）。
-    /// 0 = 不限（默认）。单 clip 账单本身超限 → WARN 一次 + 放行（活性保证）。
+    /// 0（默认）保留进程当前预算；正数覆盖进程预算。
+    /// 显式设为不限请使用 [`StreamReader::with_options_and_video_ondemand_limit`]
+    /// 的 `Some(0)`，或调用 [`crate::runtime::video_blob::VideoBlobStore::set_ondemand_limit`]。
+    /// 单 clip 账单本身超限 → WARN 一次 + 放行（活性保证）。
     ///
     /// 进程级语义：上限登记在 `VideoBlobStore` 单例上（FFI 入口读它），
-    /// 同进程多 reader 时后者覆盖前者。
+    /// setter 与 reader 显式配置按调用顺序后者覆盖前者，默认构造不覆盖。
     pub video_ondemand_bytes_limit: u64,
     /// **P3c**：请求三模态对齐视图（batch dict 透出 `av_align` 可选键）。
     /// false（默认）= 不执行 join、不透出该键（旧 trainer 零影响）。
@@ -531,6 +551,34 @@ impl StreamReader {
         global_seed: u64,
         options: StreamReaderOptions,
     ) -> std::io::Result<Self> {
+        Self::with_options_and_video_ondemand_limit(
+            index_path,
+            batch_size,
+            max_seq_len,
+            world_size,
+            rank,
+            global_seed,
+            options,
+            None,
+        )
+    }
+
+    /// Construct a reader with an optional explicit process-wide video read budget.
+    ///
+    /// `Some(limit)` overrides the legacy options field, including `Some(0)` to
+    /// disable the limit. `None` uses the field when positive, otherwise preserves
+    /// the current process budget. Explicit reader limits and process setters
+    /// follow call order: the latest update wins; default readers never update it.
+    pub fn with_options_and_video_ondemand_limit(
+        index_path: &str,
+        batch_size: usize,
+        max_seq_len: usize,
+        world_size: usize,
+        rank: usize,
+        global_seed: u64,
+        options: StreamReaderOptions,
+        video_ondemand_bytes_limit: Option<u64>,
+    ) -> std::io::Result<Self> {
         // ★ 单线程 runtime：所有用法都是"从同步上下文 block_on 一次 IO"（清单加载 / 分片
         //   下载），不需要多线程调度器。此前用 new_multi_thread() 会为**每个 reader** 起
         //   nCPU 个 worker 线程（实测 80 核机器：1 个 reader +81 线程、3 源 Mixer +324 线程），
@@ -543,6 +591,18 @@ impl StreamReader {
                     std::io::Error::other(format!("Failed to build Tokio runtime: {e}"))
                 })?,
         );
+        let normalized_index = if index_path.starts_with("http://")
+            || index_path.starts_with("https://")
+            || index_path.starts_with("s3://")
+            || index_path.starts_with("gs://")
+        {
+            index_path.to_string()
+        } else {
+            std::fs::canonicalize(index_path)?
+                .to_string_lossy()
+                .into_owned()
+        };
+        let index_path = normalized_index.as_str();
         let manifest = DatasetManifest::load_smart(&rt, index_path)?;
 
         // ★ 一致性校验：加载期 batch_size / max_seq_len 必须与构建期一致
@@ -698,10 +758,11 @@ impl StreamReader {
         // 配置静默失效（二轮 P2-3）。
         let batch_bytes = batch_size.saturating_mul(max_seq_len).saturating_mul(4);
         let predownload = resolve_predownload(options.predownload, batch_bytes);
-        // P3b：video 按需读上限登记进程级单例（FFI read_vid_blob 入口读它；
-        // 进程级语义——同进程多 reader 后者覆盖前者）
-        crate::runtime::video_blob::VideoBlobStore::global()
-            .set_ondemand_limit(options.video_ondemand_bytes_limit);
+        if let Some(limit) = video_ondemand_bytes_limit.or_else(|| {
+            (options.video_ondemand_bytes_limit > 0).then_some(options.video_ondemand_bytes_limit)
+        }) {
+            crate::runtime::video_blob::VideoBlobStore::global().set_ondemand_limit(limit);
+        }
         // P3c §7.2：对齐指纹门槛——请求 align 但数据集未启用（无指纹）→ 显式
         // 失败（缺指纹 = 未启用，禁静默降级）；指纹自相矛盾 → fail-fast。
         let (align_params, align_visual_ranges) = parse_align_params(&manifest)?;
@@ -723,6 +784,8 @@ impl StreamReader {
         let at_eof: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
         let at_eof_in_thread = at_eof.clone();
 
+        // A6：数据集身份（规范化 manifest JSON）——引用头的权威身份之一。
+        let dataset_id = crate::runtime::video_ref::dataset_id_of(&manifest)?;
         let mut inner_reader = SyncInnerReader {
             manifest: manifest.clone(),
             sampler: sampler.clone(),
@@ -743,6 +806,10 @@ impl StreamReader {
             current_mm_reader: None,
             current_vid_reader: None,
             current_vid_store_id: None,
+            index_json_path: index_path.to_string(),
+            dataset_id,
+            current_vid_generation: None,
+            current_vid_blob_len: None,
             align_enabled: options.align,
             align_params,
             align_visual_ranges,
@@ -868,11 +935,14 @@ impl StreamReader {
                                         av_align,
                                         byte_cost,
                                     )| {
-                                        // P1-2：videos 携带 (entries, pin)——pin 随 batch 存活，
-                                        // drop 时归还 blob 句柄（切 shard 只标记 retired）。
-                                        let (videos, video_pin) = match videos {
-                                            Some((entries, pin)) => (Some(entries), Some(pin)),
-                                            None => (None, None),
+                                        // P1-2：videos 携带 (entries, pin, ref)——pin 随 batch
+                                        // 存活（drop 归还 blob 句柄）；A6 的引用头随 batch 过
+                                        // FFI/pickle，供其它进程重新定位并校验。
+                                        let (videos, video_pin, video_ref) = match videos {
+                                            Some((entries, pin, reference)) => {
+                                                (Some(entries), Some(pin), Some(reference))
+                                            }
+                                            None => (None, None, None),
                                         };
                                         (
                                             BatchData::Memmap {
@@ -884,6 +954,7 @@ impl StreamReader {
                                                 videos,
                                                 av_align,
                                                 video_pin,
+                                                video_ref,
                                             },
                                             byte_cost,
                                         )
@@ -1029,11 +1100,16 @@ impl StreamReader {
         self.sampler.my_shard_batch_total(&self.manifest, epoch)
     }
 
-    /// **R1**：本轮是否已读完（预取线程已 park 在 EOF）。
+    /// **R4（消费侧）**：本轮数据是否已被**消费端**取尽。
+    ///
+    /// 生产者预取到 EOF 只说明"不会再产出新 batch"，队列里可能仍有整轮数据
+    /// （预取窗口 ≥ 轮长时是常态）。因此 `at_eof()` 必须同时满足：
+    /// 生产者已置 EOF **且** 在途队列为空——否则 Mixer checkpoint 会把尚未消费
+    /// 的 batch 当成已消费、恢复时静默跳过（R04 漏批）。
     ///
     /// 供 Mixer 判定子流耗尽（`is_exhausted(i)`）；幂等，直到下次 seek 清除。
     pub fn at_eof(&self) -> bool {
-        self.at_eof.load(Ordering::Acquire)
+        self.at_eof.load(Ordering::Acquire) && self.data_rx.is_empty()
     }
 
     /// 预取线程是否仍在运行。以前恒为 `true`（信息失真）；现在读完后线程虽保持存活
@@ -1304,6 +1380,14 @@ struct SyncInnerReader {
     /// P3b：当前 shard 的 `col_vid_blob` 在 `VideoBlobStore` 的句柄 id
     /// （代际切换时 unregister，防句柄泄漏）。
     current_vid_store_id: Option<u64>,
+    /// A6：调用方传入的 manifest 路径/URL（引用头 `index` 的来源）。
+    index_json_path: String,
+    /// A6：数据集身份（规范化 manifest JSON 的 sha256；构造期算一次）。
+    dataset_id: String,
+    /// A6：当前 shard 的 `col_vid_blob` 代际（manifest `sha256:col_vid_blob`）。
+    current_vid_generation: Option<String>,
+    /// A6：当前 shard 的 `col_vid_blob` 长度（引用头 `blob_len`）。
+    current_vid_blob_len: Option<u64>,
     /// P3c：对齐启用（请求 av_align；构造期经指纹门槛校验）
     align_enabled: bool,
     /// P3c：对齐参数（manifest 指纹解析；None = 数据集未启用对齐）
@@ -1528,8 +1612,8 @@ impl SyncInnerReader {
             ));
         }
 
-        // Vec<u8> → Vec<i32>：满足对齐条件时零拷贝转交（生命周期由 DLPack capsule 接管），
-        // 否则退化为一次拷贝 —— 旧实现无条件 transmute 是潜在 UB（复核问题 12）。
+        // Vec<u8> → Vec<i32>：始终做一次合法拷贝。原分配按 u8 布局（对齐 1）
+        // 分配，不能通过指针地址检查"变成" Vec<i32> 后按 i32 布局释放（UB）。
         let vec_i32 = bytes_into_i32_vec(bytes).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1589,7 +1673,7 @@ impl SyncInnerReader {
         let videos = self.read_vid_records_meta(&shard_filename, in_shard)?;
         let video_pairs: Option<Vec<(u64, u32)>> = videos
             .as_ref()
-            .map(|(entries, _)| entries.iter().map(|v| (v.sample_id, v.start_ms)).collect());
+            .map(|(entries, _, _)| entries.iter().map(|v| (v.sample_id, v.start_ms)).collect());
         // P3c：三模态对齐 join（请求 align 时；行 sids + 视频 rec + 音频范围 rec
         // 按 (sid, window_index) 归并）。不请求 → None（batch dict 无 av_align 键）。
         let av_align = if self.align_enabled {
@@ -1966,8 +2050,7 @@ impl SyncInnerReader {
         &mut self,
         shard_filename: &str,
         in_shard: u64,
-    ) -> std::io::Result<Option<(Vec<MmVideoEntry>, crate::runtime::video_blob::VideoBlobPin)>>
-    {
+    ) -> std::io::Result<Option<VidRecordsMeta>> {
         let Some(reader) = self.current_vid_reader.as_mut() else {
             return Ok(None);
         };
@@ -1977,6 +2060,25 @@ impl SyncInnerReader {
                 format!(
                     "[{shard_filename}] video sidecar reader exists but its blob store id is \
                      missing (internal state inconsistency)"
+                ),
+            )
+        })?;
+        // A6：引用头的身份字段（open_vid_sidecar 成功时必已置位）。
+        let generation = self.current_vid_generation.clone().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "[{shard_filename}] video sidecar is open but its generation is missing \
+                     (internal state inconsistency)"
+                ),
+            )
+        })?;
+        let blob_len = self.current_vid_blob_len.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "[{shard_filename}] video sidecar is open but its blob length is missing \
+                     (internal state inconsistency)"
                 ),
             )
         })?;
@@ -2013,7 +2115,18 @@ impl SyncInnerReader {
                     ),
                 )
             })?;
-        Ok(Some((entries, pin)))
+        // A6：跨进程引用头——批次内共享一个对象（Python 绑定层按同一对象挂到
+        // 每条 video 条目与 batch 顶层），同进程仍以 blob_ref 为准。
+        let video_ref = std::sync::Arc::new(crate::runtime::video_ref::VideoRefHeader {
+            v: crate::runtime::video_ref::VIDEO_REF_VERSION,
+            dataset_id: self.dataset_id.clone(),
+            index: self.index_json_path.clone(),
+            shard: shard_filename.to_string(),
+            generation,
+            blob_len,
+            pid: crate::runtime::video_ref::VideoRefHeader::current_pid(),
+        });
+        Ok(Some((entries, pin, video_ref)))
     }
 
     /// **P1-T5（D8）预算门**：在途账本 + 本 batch 账单超预算时延后（自旋等待
@@ -2266,20 +2379,57 @@ impl SyncInnerReader {
                         ),
                     ));
                 }
+                // R03：分配前先证明区间落在 .bin 内。损坏的 .idx 可能给出
+                // `[0, 1<<40]` 之类的伪造区间——若先 `vec![0; len]` 再读，
+                // 会先 OOM 而不是报数据损坏。
+                let bin_len = self.current_bin_len.ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("shard {shard_filename} main .bin length is not cached (internal state inconsistency: open_current_shard not called?)"),
+                    )
+                })?;
+                let span = end - start;
+                if end > bin_len {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "shard {shard_filename} batch {i} .idx range [{start}, {end}) exceeds the shard \
+                             size {bin_len}; the index or the shard file is corrupted"
+                        ),
+                    ));
+                }
                 file.seek(SeekFrom::Start(start)).map_err(locate)?;
-                let mut compressed = vec![0u8; (end - start) as usize];
-                file.read_exact(&mut compressed).map_err(locate)?;
-                let compressed_len = compressed.len() as u64;
-                zstd::stream::decode_all(&compressed[..])
-                    .map(|raw| (raw, compressed_len))
-                    .map_err(|e| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "shard {shard_filename} batch {i} zstd decompression failed: {e}"
-                            ),
-                        )
-                    })
+                let compressed = (&mut *file).take(span);
+                let compressed_len = span;
+                // R03：解压输出必须有上界——损坏的压缩帧可以声明/产出远超单批容量
+                // 的内容，`decode_all` 会在完整解压后才由调用方检查长度（先 OOM）。
+                // 用流式 decoder + `take(expected + 1)`：最多多读 1 字节以识别超长。
+                let expected_len = self.batch_size * self.max_seq_len * 4;
+                let decoder = zstd::stream::read::Decoder::new(compressed).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("shard {shard_filename} batch {i} zstd frame is invalid: {e}"),
+                    )
+                })?;
+                let mut raw = Vec::with_capacity(expected_len);
+                let mut limited = decoder.take(expected_len as u64 + 1);
+                limited.read_to_end(&mut raw).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("shard {shard_filename} batch {i} zstd decompression failed: {e}"),
+                    )
+                })?;
+                if raw.len() != expected_len {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "shard {shard_filename} batch {i} decompressed to {} byte(s), expected exactly \
+                             {expected_len}; the compressed frame is corrupted or oversized",
+                            raw.len()
+                        ),
+                    ));
+                }
+                Ok((raw, compressed_len))
             }
             _ => {
                 // 裸流：batch 定宽，算术寻址。文件长度在 open_current_shard 时已 stat
@@ -2349,6 +2499,8 @@ impl SyncInnerReader {
             crate::runtime::video_blob::VideoBlobStore::global().unregister(id);
         }
         self.current_vid_reader = None;
+        self.current_vid_generation = None;
+        self.current_vid_blob_len = None;
         if self.my_shards.is_empty() {
             self.current_arrow_reader = None;
             self.current_cu_seqlens.clear();
@@ -2364,13 +2516,15 @@ impl SyncInnerReader {
             ));
         }
         let expected_sha256 = shard.hashes.get("sha256").map(|s| s.as_str());
-        // 先物化 .bin（供下面 open_cached 直接命中本地路径；本地源等价于存在性检查）
-        self.cloud_io.ensure_local_file_verified(
+        // 先物化 .bin（供下面 open_cached 直接命中本地路径；本地源等价于存在性检查）。
+        // 返回的路径同时用于 .idx 的边界校验（索引最后一项不得超过 .bin 实际大小）。
+        let bin_path = self.cloud_io.ensure_local_file_verified(
             &self.rt,
             &self.base_dir_or_url,
             &shard.filename,
             expected_sha256,
         )?;
+        let bin_len_bytes = std::fs::metadata(&bin_path).ok().map(|m| m.len());
         if self.cancel_token.check().is_err() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
@@ -2402,6 +2556,8 @@ impl SyncInnerReader {
                     &self.base_dir_or_url,
                     &shard.filename,
                     shard.hashes.get("sha256:idx").map(|s| s.as_str()),
+                    shard.num_batches as u64,
+                    bin_len_bytes,
                 )?;
             }
         }
@@ -2643,6 +2799,9 @@ impl SyncInnerReader {
         })?;
         store_guard.disarm();
         self.current_vid_store_id = Some(store_id);
+        // A6：引用头所需的代际与长度（与冻结 sidecar 的 hash 键一致）。
+        self.current_vid_generation = shard.hashes.get("sha256:col_vid_blob").cloned();
+        self.current_vid_blob_len = Some(vid_blob_len);
         Ok(Some(reader))
     }
 
@@ -2850,44 +3009,20 @@ fn validate_arrow_batch_level_columns(
 
 /// `Vec<u8>` → `Vec<i32>`（**长度必须是 4 的倍数**，否则返回 `None`）。
 ///
-/// - 4 字节对齐且容量也是 4 的倍数：零拷贝转交（`mem::forget` 后新 Vec 接管同一块堆，
-///   最终经 `vec_to_dlpack_capsule` 交给 DLPack deleter 释放）；
-/// - 否则退化为一次拷贝：`Vec<u8>` 的分配对齐只有 1（`align_of::<i32>() == 4`），
-///   把 `*mut u8` 当 `*mut i32` 用是 UB；容量不是 4 的倍数时 `from_raw_parts` 的 cap
-///   还会小于真实分配，drop 时同样 UB（复核问题 12）。
+/// 实现**始终做一次拷贝**，不复用原 `Vec<u8>` 的堆分配：
+/// `Vec<u8>` 的分配布局对齐只有 1，而 `Vec<i32>` 重建/析构要求对齐 4。即使地址
+/// 碰巧对齐，把一块按 `Layout::array::<u8>` 分配的堆交给 `Vec<i32>` 释放也违反
+/// Rust 的分配布局契约（未定义行为）。指针地址检查不能证明分配布局，因此这里
+/// 不再走"伪装零拷贝"分支。
 ///
-/// ★ 评审 §3.6(b)：长度不变量原先只是 `debug_assert_eq!`，release 下失效时两个分支
-///   **都会静默丢弃尾部 1-3 字节**（零拷贝分支 `len = bytes.len()/4` 截断；拷贝分支
-///   `_rest` 直接不要了）——是数据损坏而非 UB，所以此前定级 Minor。但"数据被静默
-///   丢 1-3 个 token"在训练侧表现为难以定位的诡异行为，因此现在改为**运行时校验 +
-///   显式返回 None**，让调用方报错而不是继续。
-///
-/// 对齐/容量（真正与 UB 相关的部分）本来就是运行时检查，与 `bytemuck::try_cast_vec`
-/// 同构，这部分保持不变。
+/// 长度不变量原先只是 `debug_assert_eq!`，release 下失效时会静默丢弃尾部 1-3
+/// 字节——数据损坏而非 UB。现在改为**运行时校验 + 显式返回 None**，让调用方报错。
 fn bytes_into_i32_vec(bytes: Vec<u8>) -> Option<Vec<i32>> {
     if !bytes.len().is_multiple_of(4) {
         return None;
     }
-    if (bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<i32>())
-        && bytes.capacity().is_multiple_of(4)
-    {
-        let mut bytes = bytes;
-        let ptr = bytes.as_mut_ptr() as *mut i32;
-        let len = bytes.len() / 4;
-        let cap = bytes.capacity() / 4;
-        std::mem::forget(bytes);
-        // SAFETY: 对齐与容量都已校验；i32 与 u8 布局兼容（LE 平台字节序一致），
-        // 长度已在上面做过运行时校验（4 的倍数）。
-        Some(unsafe { Vec::from_raw_parts(ptr, len, cap) })
-    } else {
-        tracing::debug!(
-            "batch buffer does not satisfy i32 zero-copy conditions (ptr={:p} cap={}), falling back to one copy",
-            bytes.as_ptr(),
-            bytes.capacity()
-        );
-        let (chunks, _rest) = bytes.as_chunks::<4>();
-        Some(chunks.iter().map(|c| i32::from_le_bytes(*c)).collect())
-    }
+    let (chunks, _rest) = bytes.as_chunks::<4>();
+    Some(chunks.iter().map(|c| i32::from_le_bytes(*c)).collect())
 }
 
 /// "首次 NotFound → 重物化一次 → 再试"的通用骨架（open_cached / read_cached_bytes 共用）。
@@ -3074,7 +3209,14 @@ fn load_cu_seqlens_for_shard(
     let cu_filename = sidecar_filename(shard_filename, "cu");
     match cloud_io.ensure_local_file_verified(rt, base_dir_or_url, &cu_filename, expected_sha256) {
         Ok(_) => {}
-        Err(_) if expected_sha256.is_none() => return Ok(Vec::new()), // 旧数据集无 .cu 文件
+        // 仅"可确认的缺失文件"才允许旧格式兼容；超时、403/500、网络或缓存 IO
+        // 错误必须上报——把获取故障吞成空边界会静默改变 attention 语义。
+        Err(e)
+            if crate::io::is_missing_source_file(&e, base_dir_or_url)
+                && expected_sha256.is_none() =>
+        {
+            return Ok(Vec::new()); // 旧数据集无 .cu 文件
+        }
         Err(e) => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -3088,7 +3230,10 @@ fn load_cu_seqlens_for_shard(
         match read_cached_bytes(rt, cloud_io, base_dir_or_url, &cu_filename, expected_sha256) {
             Ok(b) => b,
             // 文件不存在且 manifest 也没记 hash = 旧数据集没有 .cu 旁路（本地路径不会走下载分支）
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && expected_sha256.is_none() => {
+            Err(e)
+                if crate::io::is_missing_source_file(&e, base_dir_or_url)
+                    && expected_sha256.is_none() =>
+            {
                 return Ok(Vec::new());
             }
             Err(e) => {
@@ -3199,24 +3344,60 @@ fn load_cu_seqlens_for_shard(
 ///
 /// 与 .cu 同款策略：manifest 未记 hash 的旧数据集缺失 → `Ok(None)`（按裸流读）；
 /// 记了 hash 却拿不到合格文件 → `Err`（否则会静默按错误格式读压缩流）。
+///
+/// **R03**：索引是"读取前分配"的唯一定位依据，必须在加载期就校验：
+/// - 项数 == `num_batches + 1`（截断/多余 = 损坏）；
+/// - 首项为 0、严格递增（`end > start` 是读取端分配的前提）；
+/// - 末项不超过 `.bin` 实际大小（`bin_len` 已知时），任何区间都落在文件内。
+///
+/// 这样损坏的 `.idx` 会在打开 shard 时以 `InvalidData` 上报，而不是在
+/// `read_pt_batch_bytes` 里按伪造区间申请巨额缓冲。
 fn load_bin_offsets_for_shard(
     rt: &tokio::runtime::Runtime,
     cloud_io: &CloudIoManager,
     base_dir_or_url: &str,
     shard_filename: &str,
     expected_sha256: Option<&str>,
+    expected_num_batches: u64,
+    bin_len: Option<u64>,
 ) -> std::io::Result<Option<Vec<u64>>> {
     let idx_filename = sidecar_filename(shard_filename, "idx");
-    if let Err(e) =
-        cloud_io.ensure_local_file_verified(rt, base_dir_or_url, &idx_filename, expected_sha256)
-    {
-        if expected_sha256.is_none() {
+    let idx_path = match cloud_io.ensure_local_file_verified(
+        rt,
+        base_dir_or_url,
+        &idx_filename,
+        expected_sha256,
+    ) {
+        Ok(path) => path,
+        Err(e)
+            if crate::io::is_missing_source_file(&e, base_dir_or_url)
+                && expected_sha256.is_none() =>
+        {
             return Ok(None); // 旧数据集无 .idx 文件
         }
+        Err(e) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{idx_filename} failed to fetch/verify: {e} (clear the cache and retry, or rebuild the dataset)"
+                ),
+            ));
+        }
+    };
+    // R03：读取前按 manifest 的 batch 数校验文件大小——避免先为一个被篡改/
+    // 损坏的超大索引文件分配内存，再在解析后才发现项数不对。
+    let expected_bytes = expected_num_batches.saturating_add(1).saturating_mul(8);
+    if let Ok(meta) = std::fs::metadata(&idx_path)
+        && meta.len() != expected_bytes
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
-                "{idx_filename} failed to fetch/verify: {e} (clear the cache and retry, or rebuild the dataset)"
+                "{idx_filename} is {} byte(s), but {} batches require exactly {expected_bytes} bytes \
+                 ({} offsets of 8 bytes); the index is truncated or the manifest is corrupt",
+                meta.len(),
+                expected_num_batches,
+                expected_num_batches.saturating_add(1)
             ),
         ));
     }
@@ -3228,7 +3409,10 @@ fn load_bin_offsets_for_shard(
         expected_sha256,
     ) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && expected_sha256.is_none() => {
+        Err(e)
+            if crate::io::is_missing_source_file(&e, base_dir_or_url)
+                && expected_sha256.is_none() =>
+        {
             return Ok(None); // 旧数据集没有 .idx 旁路
         }
         Err(e) => {
@@ -3249,15 +3433,143 @@ fn load_bin_offsets_for_shard(
         ));
     }
     let (chunks, _rest) = bytes.as_chunks::<8>();
-    Ok(Some(
-        chunks.iter().map(|c| u64::from_le_bytes(*c)).collect(),
-    ))
+    let offsets: Vec<u64> = chunks.iter().map(|c| u64::from_le_bytes(*c)).collect();
+    // R03：项数必须恰好是 num_batches + 1（截断/多余的索引会让 batch 定位错位）。
+    let expected_entries = expected_num_batches.saturating_add(1);
+    if offsets.len() as u64 != expected_entries {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{idx_filename} contains {} offset(s) but the manifest declares {expected_num_batches} \
+                 batch(es) (expecting {expected_entries} offsets); the index is truncated or the manifest \
+                 is corrupt (clear the cache and re-download, or rebuild the dataset)",
+                offsets.len()
+            ),
+        ));
+    }
+    // R03：首项 0、严格递增 —— 读取端会在分配前依赖这些不变量。
+    if offsets.first().copied() != Some(0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{idx_filename} first offset must be 0 (got {:?}); the offset table is corrupted",
+                offsets.first()
+            ),
+        ));
+    }
+    if let Some(bad_pair) = offsets.windows(2).find(|w| w[1] <= w[0]) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{idx_filename} offsets are not strictly increasing ({} -> {}); the offset table is corrupted",
+                bad_pair[0], bad_pair[1]
+            ),
+        ));
+    }
+    // R03：末项不得越过 .bin 实际大小；否则读取端会按伪造的大区间分配内存。
+    if let (Some(last), Some(len)) = (offsets.last().copied(), bin_len)
+        && last > len
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{idx_filename} last offset {last} exceeds the shard size {len}; the offset table or the \
+                 shard file is corrupted (clear the cache and re-download, or rebuild the dataset)"
+            ),
+        ));
+    }
+    Ok(Some(offsets))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::builder::metadata::{DatasetManifest, ShardMeta};
+
+    #[test]
+    fn video_budget_legacy_options_and_explicit_override_priority() {
+        use crate::runtime::video_blob::VideoBlobStore;
+        use std::sync::mpsc;
+
+        fn assert_budget(held_bytes: u64, requested: u64, blocked: bool) {
+            let store = VideoBlobStore::global();
+            let held = store.reserve_ondemand(held_bytes);
+            let (started_tx, started_rx) = mpsc::channel();
+            let (tx, rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                let _reservation = VideoBlobStore::global().reserve_ondemand(requested);
+                tx.send(()).unwrap();
+            });
+            started_rx.recv().unwrap();
+            let result = rx.recv_timeout(Duration::from_millis(150));
+            drop(held);
+            worker.join().unwrap();
+            assert_eq!(result.is_err(), blocked);
+        }
+
+        let dir = make_local_dataset("video_budget_priority", 1, 1, 4, 16);
+        let index = dir.join("index.json");
+        let open = |field, explicit| {
+            StreamReader::with_options_and_video_ondemand_limit(
+                index.to_str().unwrap(),
+                1,
+                4,
+                1,
+                0,
+                42,
+                StreamReaderOptions {
+                    video_ondemand_bytes_limit: field,
+                    ..Default::default()
+                },
+                explicit,
+            )
+            .unwrap()
+        };
+        let store = VideoBlobStore::global();
+        struct ResetBudget;
+        impl Drop for ResetBudget {
+            fn drop(&mut self) {
+                VideoBlobStore::global().set_ondemand_limit(0);
+            }
+        }
+        let _reset = ResetBudget;
+        store.set_ondemand_limit(8);
+        let reader = StreamReader::new(index.to_str().unwrap(), 1, 4, 1, 0, 42).unwrap();
+        drop(reader);
+        assert_budget(8, 1, true);
+
+        let reader = StreamReader::with_options(
+            index.to_str().unwrap(),
+            1,
+            4,
+            1,
+            0,
+            42,
+            StreamReaderOptions {
+                video_ondemand_bytes_limit: 16,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        drop(reader);
+        assert_budget(8, 8, false);
+
+        drop(open(16, Some(4)));
+        assert_budget(4, 1, true);
+        drop(open(16, Some(0)));
+        assert_budget(16, 1, false);
+
+        store.set_ondemand_limit(8);
+        let readers = vec![open(0, None), open(0, None)];
+        let mixer =
+            crate::runtime::mixer::StreamMixer::new(readers, vec![1.0, 1.0], 42, 0).unwrap();
+        assert_budget(8, 1, true);
+        store.set_ondemand_limit(16);
+        assert_budget(8, 8, false);
+        drop(mixer);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// 造一个"本地数据集"：index.json + 指定内容的 shard_00000.bin
     fn make_local_dataset(
@@ -3746,6 +4058,123 @@ mod tests {
                 panic!("after Seek back to start, reading should continue (thread must stay alive)")
             }
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **R04 回归**：生产者预取到 EOF ≠ 消费端已耗尽。预取窗口容纳整轮时，
+    /// 消费 1 批后队列里仍有数据，`at_eof()` 必须为 false（否则 Mixer 的
+    /// checkpoint 会把未消费 batch 记成已完成，恢复时静默跳过）。
+    #[test]
+    fn at_eof_tracks_consumer_exhaustion_not_producer_prefetch() {
+        let (batch_size, max_seq_len) = (2usize, 4usize);
+        let total_bytes = batch_size * max_seq_len * 4 * 4; // 4 个 batch
+        let dir = make_local_dataset("consumer_eof", 4, batch_size, max_seq_len, total_bytes);
+        let reader = open_reader(&dir, batch_size, max_seq_len);
+
+        // 消费 1 批，等待预取线程把余下 3 批全部送入队列并到达生产者 EOF。
+        assert!(
+            matches!(
+                next_within(&reader, Duration::from_secs(5)),
+                Some(Ok(Some(BatchData::Memmap { .. })))
+            ),
+            "first batch should be readable"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+
+        assert!(
+            !reader.at_eof(),
+            "producer EOF with queued-but-unconsumed batches must not be reported as exhausted"
+        );
+
+        // 消费端取尽余下 3 批后才是真正的 EOF。
+        for i in 0..3 {
+            assert!(
+                matches!(
+                    next_within(&reader, Duration::from_secs(5)),
+                    Some(Ok(Some(BatchData::Memmap { .. })))
+                ),
+                "batch {} should still be queued and consumable",
+                i + 2
+            );
+        }
+        assert!(matches!(reader.try_next(), Err(ReaderExit::Eof)));
+        assert!(
+            reader.at_eof(),
+            "after the queue is drained, at_eof should be true"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **R03 回归**：损坏的 `.idx` 给出越过 `.bin` 大小的伪造区间时，必须在
+    /// 分配压缩缓冲之前拒绝（旧实现按 `(end-start)` 先 `vec![0; ...]` → OOM）。
+    #[test]
+    fn corrupt_idx_range_beyond_shard_fails_before_allocation() {
+        let (batch_size, max_seq_len) = (2usize, 4usize);
+        let dir = std::env::temp_dir().join(format!(
+            "megadata_idx_corrupt_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let raw = vec![0x11u8; batch_size * max_seq_len * 4];
+        let frame = zstd::stream::encode_all(&raw[..], 3).unwrap();
+        std::fs::write(dir.join("shard_00000.bin"), &frame).unwrap();
+
+        // .cu：1 条合法记录 [0, batch_capacity]
+        let capacity = (batch_size * max_seq_len) as i32;
+        let mut cu = Vec::new();
+        cu.extend_from_slice(&2u32.to_le_bytes());
+        cu.extend_from_slice(&0i32.to_le_bytes());
+        cu.extend_from_slice(&capacity.to_le_bytes());
+        std::fs::write(dir.join("shard_00000.cu"), &cu).unwrap();
+
+        // .idx：首项 0，次项是远超 .bin 实际大小的伪造区间
+        let mut idx = Vec::new();
+        idx.extend_from_slice(&0u64.to_le_bytes());
+        idx.extend_from_slice(&(1u64 << 40).to_le_bytes());
+        std::fs::write(dir.join("shard_00000.idx"), &idx).unwrap();
+
+        let mut manifest = DatasetManifest::new(StorageFormat::ZstdMds, max_seq_len);
+        manifest.global_stats.batch_size = batch_size;
+        manifest.shards.push(ShardMeta {
+            shard_id: 0,
+            filename: "shard_00000.bin".to_string(),
+            num_batches: 1,
+            size_bytes: frame.len() as u64,
+            hashes: Default::default(),
+            align_aud_range: None,
+        });
+        manifest
+            .save_to_file(dir.join("index.json").to_str().unwrap())
+            .unwrap();
+
+        // 索引在打开 shard 时加载并校验失败——不会走到 `read_pt_batch_bytes` 的
+        // `vec![0; (end-start)]` 分配路径。
+        let err = open_reader_expect_err(&dir, batch_size, max_seq_len);
+        assert!(
+            err.to_string().contains("exceeds the shard size"),
+            "corrupt .idx must be reported as data corruption at open time, got: {err}"
+        );
+
+        let sparse_len = 1u64 << 40;
+        File::create(dir.join("shard_00000.bin"))
+            .unwrap()
+            .set_len(sparse_len)
+            .unwrap();
+        manifest.shards[0].size_bytes = sparse_len;
+        manifest
+            .save_to_file(dir.join("index.json").to_str().unwrap())
+            .unwrap();
+        let reader = open_reader(&dir, batch_size, max_seq_len);
+        assert!(matches!(
+            next_within(&reader, Duration::from_secs(10)),
+            Some(Err(ReaderExit::Fatal(_)))
+        ));
+        drop(reader);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4302,7 +4731,7 @@ mod tests {
         );
         reader.cancel();
         // 前台消费干通道（每个取走的 batch 在 try_next 内归还），直至断开 → Eof
-        while reader.try_next().is_ok() {}
+        while matches!(reader.try_next(), Ok(Some(_)) | Ok(None)) {}
         assert_eq!(
             reader.in_flight_bytes(),
             0,

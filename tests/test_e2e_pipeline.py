@@ -67,7 +67,6 @@ def fake_sft_environment():
         yield output_arrow_dir
 
 
-@pytest.mark.real_tokenizer
 def test_dimension_1_e2e_parity(fake_sft_environment):
     """
     【维度一验证】：端到端逻辑与掩码验证

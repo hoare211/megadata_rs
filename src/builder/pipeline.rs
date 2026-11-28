@@ -1846,7 +1846,8 @@ pub async fn run_offline_builder_pipeline(
     progress: Arc<BuildProgress>,
     encoder: Option<PyBatchEncoder>,
     bbpe: Option<Arc<BBPETokenizer>>,
-    // 是否落盘文档级旁路列（`doc_ids` / `loss_weights`）。关闭时磁盘/内存零额外开销。
+    // 是否落盘文档级旁路列（`doc_ids` / `loss_weights`），公开行为见
+    // `docs/guide/使用指南.md` §3.6。关闭时磁盘/内存零额外开销。
     extra_columns: bool,
     // P2：vlm 模式专用——多模态 Python 编码器 + 视觉预算/标签配置。
     // `mode != "vlm"` 时必须为 `None`（pt/sft 零行为变更）。
@@ -1859,6 +1860,35 @@ pub async fn run_offline_builder_pipeline(
         "🚀 Starting megadata_rs fast build pipeline [{}] mode...",
         mode.to_uppercase()
     );
+    // R02：构建期分片名是固定序列（shard_00000.*），写入用 File::create 会立即
+    // 截断同名文件；失败/取消清理还会按 manifest 删除本轮同名分片。若目标目录
+    // 里已有旧数据集，一次失败的 B 构建就会破坏 A 的数据（旧 index.json 仍在，
+    // 但它引用的分片已被覆盖/删除）。最小安全边界：拒绝任何非空目标目录，
+    // 要求用户显式选择新的空目录（或自行清理旧内容）。
+    std::fs::create_dir_all(&output_dir)
+        .map_err(|e| format!("Failed to create output directory: {e}"))?;
+    let output_lock = std::fs::File::open(&output_dir)
+        .map_err(|e| format!("Failed to open output directory: {e}"))?;
+    fs2::FileExt::try_lock_exclusive(&output_lock)
+        .map_err(|e| format!("Output directory is already in use or cannot be locked: {e}"))?;
+    match std::fs::read_dir(&output_dir) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                return Err(format!(
+                    "output directory {output_dir} already exists and is not empty: refusing to build into it \
+                     because shard filenames are fixed (shard_00000.*) and a failed/cancelled build would \
+                     overwrite or delete files belonging to an existing dataset. Choose a new empty directory, \
+                     or remove the old contents explicitly."
+                ));
+            }
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "Failed to inspect output directory {output_dir}: {e}"
+            ));
+        }
+        Err(_) => {}
+    }
     std::fs::create_dir_all(&output_dir)
         .map_err(|e| format!("Failed to create output directory: {e}"))?;
 
@@ -2394,8 +2424,7 @@ pub async fn run_offline_builder_pipeline(
                     .filter_map(|json_str| {
                         match template_engine.render_chat(&json_str, false) {
                             Ok(rendered) => {
-                                let enc =
-                                    tokenizer.encode(&rendered, &HashSet::new(), true);
+                                let enc = tokenizer.encode(&rendered, &HashSet::new(), true);
                                 // F7 注入检测（只计数 + 限频 WARN，不丢弃样本）
                                 check_turn_injection(
                                     &enc.tokens,

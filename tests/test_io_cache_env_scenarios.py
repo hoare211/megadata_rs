@@ -8,11 +8,16 @@ from __future__ import annotations
 
 import contextlib
 import http.server
+import json
 import os
 import shutil
 import signal
 import socket
+import struct
+import subprocess
+import sys
 import threading
+import time
 import urllib.parse
 from collections import Counter
 
@@ -26,16 +31,26 @@ from _scenario_kit import (
     load_index,
     pt_records,
     read_batches,
+    run_python_subprocess,
     sft_records,
 )
+
+try:                                    # A3：受限内存用例的前置能力探测
+    import resource as _resource
+    _HAS_RLIMIT_AS = hasattr(_resource, "RLIMIT_AS")
+except ImportError:                     # pragma: no cover - 非 POSIX 平台
+    _HAS_RLIMIT_AS = False
 
 
 # ==============================================================================
 # 夹具：可计数的 HTTP 服务器（模拟对象存储 / CDN）
 # ==============================================================================
 @contextlib.contextmanager
-def serve_dir(directory: str):
-    """把目录作为 HTTP 根对外提供，并统计每个路径的 GET 次数。"""
+def serve_dir(directory: str, *, delay: float = 0.0):
+    """把目录作为 HTTP 根对外提供，并统计每个路径的 GET 次数。
+
+    `delay`：每个响应前的固定延迟（A8 用来扩大并发窗口，不改变内容）。
+    """
     counts: Counter = Counter()
 
     class Handler(http.server.SimpleHTTPRequestHandler):
@@ -47,6 +62,41 @@ def serve_dir(directory: str):
 
         def do_GET(self):
             counts[urllib.parse.urlparse(self.path).path] += 1
+            if delay > 0:
+                time.sleep(delay)
+            super().do_GET()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_address[1]}", counts
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@contextlib.contextmanager
+def serve_with_fault(directory: str, fault):
+    """可注入故障的静态服务器：`fault(path)` 返回 None / HTTP 状态码 / "timeout"。"""
+    counts: Counter = Counter()
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=directory, **kwargs)
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            path = urllib.parse.urlparse(self.path).path
+            counts[path] += 1
+            action = fault(path)
+            if action == "timeout":
+                time.sleep(5.0)             # 远大于测试里设置的 1s 读取超时
+            elif isinstance(action, int):
+                self.send_error(action, "injected fault")
+                return
             super().do_GET()
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -454,3 +504,370 @@ def test_cloud_scheme_dispatch_error_message(local_pt):
     msg = str(exc.value)
     assert "definitely-not-a-real-bucket-xyz" in msg or "失败" in msg, \
         f"云路径失败信息不可操作：{msg}"
+
+
+# ==============================================================================
+# 6. A3：有界压缩读取（受限内存子进程）
+# ==============================================================================
+def _bounded_memory_reader_source(index_path: str) -> str:
+    """子进程：导入完成后把地址空间限制到“当前 + 1 GiB”，再开始读取。
+
+    正确实现应在分配前/流式读取处报错；若回归成“先按伪造长度分配”
+    或 `decode_all`，会因 MemoryError / Rust abort 而非受控异常退出。
+    """
+    return f"""
+import os, resource, sys
+from megadata import BatchStream
+
+loader = BatchStream(index_json_path={index_path!r}, batch_size={BATCH_SIZE},
+                     max_seq_len={MAX_SEQ_LEN}, world_size=1, rank=0, shuffle=False)
+
+def _vm_bytes():
+    with open("/proc/self/statm", "r", encoding="ascii") as f:
+        pages = int(f.read().split()[0])
+    return pages * os.sysconf("SC_PAGE_SIZE")
+
+limit = _vm_bytes() + 1024 * 1024 * 1024
+resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+try:
+    for _ in loader:
+        pass
+except Exception as e:
+    print("EXPECTED_ERROR", type(e).__name__, str(e)[:300].replace(chr(10), " "), flush=True)
+    sys.exit(0)
+print("NO_ERROR", flush=True)
+sys.exit(2)
+"""
+
+
+def _copy_dataset(local_pt, tmp_path):
+    root = tmp_path / "ds"
+    shutil.copytree(os.path.dirname(local_pt), root)
+    manifest = json.loads((root / "index.json").read_text(encoding="utf-8"))
+    return root, manifest
+
+
+def _sidecar(root, manifest, shard_index: int, suffix: str):
+    shard = manifest["shards"][shard_index]
+    return root / f"{os.path.splitext(shard['filename'])[0]}.{suffix}"
+
+
+@pytest.mark.skipif(not _HAS_RLIMIT_AS, reason="平台不支持 RLIMIT_AS")
+def test_bounded_memory_corrupt_idx_range(local_pt, tmp_path):
+    """R03/A3：`.idx` 伪造 1 TiB 区间 → 受限内存子进程内受控报错，不 OOM/abort。"""
+    root, manifest = _copy_dataset(local_pt, tmp_path)
+    n = int(manifest["shards"][0]["num_batches"])
+    bogus = [0, 1 << 40] + [(1 << 40) + i for i in range(1, n)]
+    assert len(bogus) == n + 1
+    _sidecar(root, manifest, 0, "idx").write_bytes(
+        b"".join(v.to_bytes(8, "little") for v in bogus))
+
+    proc = run_python_subprocess(_bounded_memory_reader_source(str(root / "index.json")))
+    assert proc.returncode == 0, (
+        f"子进程非受控退出（rc={proc.returncode}）；stdout={proc.stdout!r} stderr={proc.stderr!r}")
+    assert "EXPECTED_ERROR" in proc.stdout, proc.stdout + proc.stderr
+    assert "exceeds" in proc.stdout or "corrupt" in proc.stdout.lower(), proc.stdout
+
+
+@pytest.mark.skipif(not _HAS_RLIMIT_AS, reason="平台不支持 RLIMIT_AS")
+def test_bounded_memory_truncated_idx(local_pt, tmp_path):
+    """R03/A3：截断的 `.idx` → 受限内存子进程内受控报错。"""
+    root, manifest = _copy_dataset(local_pt, tmp_path)
+    _sidecar(root, manifest, 0, "idx").write_bytes(b"\x00" * 8)
+
+    proc = run_python_subprocess(_bounded_memory_reader_source(str(root / "index.json")))
+    assert proc.returncode == 0, (
+        f"子进程非受控退出（rc={proc.returncode}）；stdout={proc.stdout!r} stderr={proc.stderr!r}")
+    assert "EXPECTED_ERROR" in proc.stdout, proc.stdout + proc.stderr
+    assert "truncated" in proc.stdout or "expect" in proc.stdout.lower(), proc.stdout
+
+
+def _write_oversized_zstd_frame(path, *, gib: int) -> bytes:
+    """流式生成“解压后约 gib GiB”的 zstd 帧，避免测试本身占用大内存。"""
+    import zstandard
+
+    chunk = b"\x00" * (1 << 20)
+    with open(path, "wb") as f:
+        cctx = zstandard.ZstdCompressor(level=1)
+        with cctx.stream_writer(f, closefd=False) as writer:
+            for _ in range(gib * 1024):
+                writer.write(chunk)
+    return path.read_bytes()
+
+
+@pytest.mark.skipif(not _HAS_RLIMIT_AS, reason="平台不支持 RLIMIT_AS")
+def test_bounded_memory_oversized_zstd_frame(local_pt, tmp_path):
+    """R03/A3：解压输出远超单批容量的压缩帧 → 受控报错，不发生无界解压。"""
+    pytest.importorskip("zstandard")
+    root, manifest = _copy_dataset(local_pt, tmp_path)
+    n = int(manifest["shards"][0]["num_batches"])
+    idx_path = _sidecar(root, manifest, 0, "idx")
+    bin_path = _sidecar(root, manifest, 0, "bin")
+
+    old_offsets = list(struct.unpack(f"<{n + 1}Q", idx_path.read_bytes()))
+    old_bin = bin_path.read_bytes()
+    first_len = old_offsets[1]
+    frame = _write_oversized_zstd_frame(tmp_path / "oversized.zst", gib=2)
+    bin_path.write_bytes(frame + old_bin[first_len:])
+    idx_path.write_bytes(b"".join(
+        v.to_bytes(8, "little")
+        for v in [0] + [o - first_len + len(frame) for o in old_offsets[1:]]))
+
+    proc = run_python_subprocess(_bounded_memory_reader_source(str(root / "index.json")))
+    assert proc.returncode == 0, (
+        f"子进程非受控退出（rc={proc.returncode}）；stdout={proc.stdout!r} stderr={proc.stderr!r}")
+    assert "EXPECTED_ERROR" in proc.stdout, proc.stdout + proc.stderr
+    assert "decompressed" in proc.stdout or "oversized" in proc.stdout, proc.stdout
+
+
+# ==============================================================================
+# 7. A7：HTTP 500 / 403 / 超时不得冒充“文件不存在”
+# ==============================================================================
+def _remote_dataset(local_pt, tmp_path, monkeypatch):
+    root = tmp_path / "served"
+    shutil.copytree(os.path.dirname(local_pt), root)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv("MEGADATA_CACHE_DIR", str(cache))
+    monkeypatch.delenv("MEGADATA_VALIDATE_CACHE", raising=False)
+    manifest = json.loads((root / "index.json").read_text(encoding="utf-8"))
+    victim = f"/{os.path.splitext(manifest['shards'][0]['filename'])[0]}.cu"
+    return root, victim
+
+
+def _read_all(index_url: str, *, limit: int = 10_000):
+    from megadata import BatchStream
+
+    loader = BatchStream(index_json_path=index_url, batch_size=BATCH_SIZE,
+                         max_seq_len=MAX_SEQ_LEN, world_size=1, rank=0,
+                         shuffle=False, shard_order="sequential")
+    for i, _ in enumerate(loader):
+        if i > limit:
+            pytest.fail("读取超限仍未报错：HTTP 故障被静默吞掉（回归）")
+
+
+@pytest.mark.parametrize("status", [500, 403])
+def test_http_error_on_cu_is_not_treated_as_missing(local_pt, tmp_path, monkeypatch, status):
+    """R09/A7：`.cu` 返回 500/403 → 必须报错，且不产生“正常空边界 batch”。"""
+    root, victim = _remote_dataset(local_pt, tmp_path, monkeypatch)
+
+    def fault(path: str):
+        return status if path == victim else None
+
+    with serve_with_fault(str(root), fault) as (base, counts):
+        with pytest.raises(OSError) as exc:
+            _read_all(f"{base}/index.json")
+    assert counts[victim] >= 1
+    assert str(status) in str(exc.value) or "HTTP" in str(exc.value), str(exc.value)
+
+
+def test_http_timeout_is_bounded_and_not_missing(local_pt, tmp_path, monkeypatch):
+    """R09/A7：读取超时必须可配置、有界，并且不得走“缺失兼容”分支。"""
+    root, victim = _remote_dataset(local_pt, tmp_path, monkeypatch)
+    monkeypatch.setenv("MEGADATA_HTTP_READ_TIMEOUT_SECS", "1")
+
+    def fault(path: str):
+        return "timeout" if path == victim else None
+
+    started = time.monotonic()
+    with serve_with_fault(str(root), fault) as (base, _counts):
+        with pytest.raises(OSError) as exc:
+            _read_all(f"{base}/index.json")
+    elapsed = time.monotonic() - started
+    msg = str(exc.value).lower()
+    assert "timed out" in msg or "timeout" in msg or "failed" in msg, msg
+    assert elapsed < 60, f"超时未被有界处理，耗时 {elapsed:.1f}s"
+
+
+def test_missing_legacy_cu_hash_free_still_reads(tmp_path):
+    """R09 正例：无 hash 记录的旧 `.cu` 缺失时仍按裸流语义读取（无 cu_seqlens）。"""
+    idx = build_dataset(str(tmp_path / "legacy"), pt_records(20), "pt",
+                        batches_per_shard=100, compression="zstd")
+    root = tmp_path / "legacy" / "ds"
+    manifest = json.loads((root / "index.json").read_text(encoding="utf-8"))
+    assert len(manifest["shards"]) == 1, "本用例需要单 shard 数据集"
+    manifest["shards"][0]["hashes"].pop("sha256:cu", None)
+    _sidecar(root, manifest, 0, "cu").unlink()
+    (root / "index.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert idx == str(root / "index.json")
+
+    batches = read_batches(str(root / "index.json"))
+    assert batches, "旧数据集缺 .cu 时应能按裸流读出数据"
+    assert all("cu_seqlens" not in b for b in batches), \
+        "无 hash 的旧 .cu 缺失应降级为裸流语义（不产生 cu_seqlens）"
+
+
+# ==============================================================================
+# 8. A8：跨进程屏障下的稳定单飞锁
+# ==============================================================================
+_SINGLE_FLIGHT_CHILD = r"""
+import hashlib, os, sys, time
+from megadata import BatchStream
+
+index_url, done, repeat = sys.argv[1:4]
+for round_id in range(2 if repeat != "-" else 1):
+    if round_id:
+        deadline = time.monotonic() + 120
+        while not os.path.exists(repeat):
+            if time.monotonic() > deadline:
+                raise RuntimeError("repeat barrier timed out")
+            time.sleep(0.01)
+    loader = BatchStream(index_json_path=index_url, batch_size=4, max_seq_len=64,
+                         world_size=1, rank=0, shuffle=False, shard_order="sequential")
+    h = hashlib.sha1()
+    count = 0
+    for batch in loader:
+        h.update(batch["input_ids"].detach().cpu().contiguous().numpy().tobytes())
+        count += 1
+    loader.close()
+    print("OK", count, h.hexdigest(), flush=True)
+    open(done, "w").close()
+"""
+
+
+def _wait_until(predicate, message, timeout=60):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.01)
+    pytest.fail(message)
+
+
+def _flock_rows(lock_path):
+    """Linux 内核锁表提供持锁者/真实阻塞者证据，而不是进程启动标记。"""
+    st = lock_path.stat()
+    identity = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+    with open("/proc/locks", encoding="ascii") as f:
+        return [line.split() for line in f if identity in line.split()]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux /proc/locks")
+def test_cross_process_single_flight_with_barrier(tmp_path):
+    """持锁下载 → 两个内核等待者 → 在途 LRU 驱逐 → 放行；同 PID 重下临时名唯一。"""
+    from pathlib import Path
+
+    index = build_dataset(str(tmp_path / "source"), pt_records(40), "pt",
+                          batches_per_shard=100, compression="zstd")
+    root = Path(index).parent
+    manifest = json.loads(Path(index).read_text())
+    assert len(manifest["shards"]) == 1
+    victim = "/" + manifest["shards"][0]["filename"]
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    env = os.environ.copy()
+    env["MEGADATA_CACHE_DIR"] = str(cache)
+    env.pop("MEGADATA_CACHE_LIMIT", None)
+    entered = threading.Event()
+    release = threading.Event()
+    counts = Counter()
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(root), **kwargs)
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            path = urllib.parse.urlparse(self.path).path
+            counts[path] += 1
+            if path == victim:
+                data = (root / path.lstrip("/")).read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data[:1])
+                self.wfile.flush()
+                entered.set()
+                if not release.wait(120):
+                    return
+                self.wfile.write(data[1:])
+            else:
+                super().do_GET()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/index.json"
+    procs = []
+    repeat = tmp_path / "repeat"
+    done = [tmp_path / f"done_{i}" for i in range(3)]
+
+    def start(i, child_env=env, repeat_path="-"):
+        p = subprocess.Popen([sys.executable, "-c", _SINGLE_FLIGHT_CHILD,
+                              url, str(done[i]), str(repeat_path)],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, env=child_env)
+        procs.append(p)
+        return p
+
+    try:
+        owner = start(0, repeat_path=repeat)
+        assert entered.wait(60), "A 未进入受控下载"
+        temp = _wait_until(lambda: list(cache.glob("*.bin.tmp.*")), "未发现 A 在途临时文件")[0]
+        lock = cache / (temp.name.split(".tmp.")[0] + ".lock")
+        inode = lock.stat().st_ino
+        temp_inode = temp.stat().st_ino
+        assert any("->" not in row and str(owner.pid) in row for row in _flock_rows(lock))
+        start(1)
+        start(2)
+        def two_waiters():
+            rows = _flock_rows(lock)
+            return all(any("->" in row and str(p.pid) in row for row in rows)
+                       for p in procs[1:3])
+        _wait_until(two_waiters, "B/C 未在 A 的同一锁 inode 上进入内核等待")
+
+        cold = cache / "cold-entry"
+        cold.write_bytes(b"x" * 4096)
+        os.utime(cold, (1, 1))
+        evict_env = dict(env, MEGADATA_CACHE_LIMIT="1")
+        (root / "evict").mkdir()
+        for path in root.iterdir():
+            if path.is_file():
+                shutil.copy2(path, root / "evict" / path.name)
+        evict_url = url.replace("/index.json", "/evict/index.json")
+        evict_source = ("from megadata import BatchStream; "
+                        f"s=BatchStream({evict_url!r}, batch_size=4, max_seq_len=64, "
+                        "world_size=1, rank=0, shuffle=False); list(s); s.close()")
+        evictor = subprocess.run([sys.executable, "-c", evict_source], env=evict_env,
+                                 capture_output=True, text=True, timeout=60)
+        assert evictor.returncode == 0, evictor.stdout + evictor.stderr
+        assert not cold.exists(), "必须实际发生 LRU 驱逐"
+        assert temp.stat().st_ino == temp_inode, "在途临时文件不得被驱逐"
+        assert lock.stat().st_ino == inode, "活跃锁 inode 不得被驱逐/重建"
+        assert two_waiters(), "驱逐后 B/C 仍须等待原锁"
+        assert counts[victim] == 1
+        release.set()
+        _wait_until(lambda: all(p.exists() for p in done), "三个读取者未完成第一轮")
+        assert counts[victim] == 1, "等待者应复用持锁者下载结果"
+
+        final = cache / temp.name.split(".tmp.")[0]
+        final.unlink()
+        entered.clear()
+        release.clear()
+        repeat.touch()
+        assert entered.wait(60), "同一 PID 第二次下载未进入屏障"
+        second = _wait_until(lambda: list(cache.glob(final.name + ".tmp.*")), "未发现第二次临时文件")[0]
+        assert second.name != temp.name, "同 PID 同缓存键每请求临时名必须唯一"
+        assert second.name.split(".tmp.")[1].split(".")[0] == str(owner.pid)
+        assert lock.stat().st_ino == inode
+        release.set()
+        results = [p.communicate(timeout=120) for p in procs]
+        lines = []
+        for p, (out, err) in zip(procs, results):
+            assert p.returncode == 0, out + err
+            lines.extend(line for line in out.splitlines() if line.startswith("OK "))
+        assert len(lines) == 4
+        assert len(set(lines)) == 1, "三进程和同 PID 重下必须逐字节一致"
+        assert counts[victim] == 2
+        assert not list(cache.glob("*.tmp.*"))
+    finally:
+        release.set()
+        repeat.touch()
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+            p.communicate()
+        srv.shutdown()
+        srv.server_close()

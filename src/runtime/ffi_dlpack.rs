@@ -527,6 +527,7 @@ mod tests {
 
     // ==================== P1-T6（D8）共享 blob 生命周期 ====================
 
+    /// 仅在 pyo3-tests 的 DLPack 用例下使用；默认特性下无解释器路径，不编译。
     #[cfg(feature = "pyo3-tests")]
     const U8_DTYPE: DLDataType = DLDataType {
         code: 1,

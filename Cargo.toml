@@ -1,7 +1,8 @@
 [package]
 name = "megadata_rs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 description = "The Ultimate LLM Data Pipeline Engine — zero-copy, Rust-native dataset builder and loader for LLM/VLM training"
 repository = "https://github.com/hoare211/megadata_rs"
@@ -55,7 +56,6 @@ rand = { version = "0.9", features = ["std"] }
 # 直接依赖 rand_chacha：StreamMixer 需要 ChaCha 的 word_pos/set_word_pos
 # 实现断点续训 O(1) 恢复（StdRng 不透出该 API）。
 rand_chacha = "0.9"
-proptest = "1.11.0"
 
 # 控制面基建（借鉴 streaming）：
 # zstd - PT 裸流 per-batch frame 压缩（StorageFormat::ZstdMDS）
@@ -71,7 +71,7 @@ fs2 = "0.4"
 bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 # half — f16 位型（loss_weights 旁路列走 DLPack 的 float16 dtype，标准库无 f16）
 half = "2"
-# 5. (预留) Arrow 内存格式支持 (Phase 2 使用)
+# 5. (预留) Arrow 内存格式支持（Phase 2 使用）
 # arrow = { version = "*", features = ["pyarrow", "ffi"] }
 
 # 云原生存储支持
@@ -84,6 +84,10 @@ hex = "0.4"
 sha2 = "0.11"
 
 reqwest = { version = "0.13", features = ["blocking"] }
+
+[dev-dependencies]
+# 仅用于 DocumentAwarePacker 的属性测试；发布产物无需携带该依赖。
+proptest = "1.11.0"
 
 # P4（待网络可用时启用）：webdataset tar 分片读取 + gzip 流式解压 + parquet 源读取。
 # tar = "0.4"
@@ -102,3 +106,11 @@ too_many_arguments = "allow"
 lto = "fat"           # 开启极限链接期优化
 codegen-units = 1     # 提升极致性能
 opt-level = 3
+
+# 开发构建精简调试产物，避免大型依赖树占满本地磁盘。
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = false

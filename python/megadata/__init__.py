@@ -39,9 +39,9 @@ try:
     try:
         __version__ = _pkg_version("megadata")
     except _PkgNotFound:
-        __version__ = "0.2.0"
+        __version__ = "0.3.0"
 except ImportError:  # pragma: no cover - 极老 Python 兜底
-    __version__ = "0.2.0"
+    __version__ = "0.3.0"
 
 
 # ------------------------------------------------------------------

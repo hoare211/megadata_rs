@@ -15,7 +15,7 @@ pub struct PackedBatch {
     /// （A4：数据自描述优先于运行期反推）。
     /// PT（GreedyPacker）无行概念，恒为空 Vec。
     pub row_lens: Vec<i32>,
-    /// **文档级旁路列**（DLPack 列扩展落地层）：
+    /// **文档级旁路列**（公开行为见 `docs/guide/使用指南.md` §3.6）：
     ///
     /// - `doc_ids`：与 `input_ids` 同构的逐 token 文档序号（`batch_size*max_seq_len`），
     ///   pad 位置填 `-1`。用途：文档级 loss 加权 / 课程学习 / 训练样本追溯——

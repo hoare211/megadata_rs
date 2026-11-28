@@ -1,6 +1,6 @@
 """megadata 仿真器：不跑真实训练，回答"shard 多大 / cache_limit 设多少 / predownload 设多少"。
 
-定位：按 step 步进的吞吐 / 缓存 / 饥饿仿真，
+定位（公开说明见 ``docs/guide/使用指南.md`` §7）：按 step 步进的吞吐 / 缓存 / 饥饿仿真，
 数据源是 Rust 侧 ``plan_shard_sequence``（与 ``RustStreamReader`` 同一套分区 / 置换纯函数）
 + ``index.json`` 的 shard 元数据（``size_bytes`` 是磁盘字节数，含压缩，因此下载量统计对压缩感知）。
 

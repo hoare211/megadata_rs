@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-[![Rust](https://img.shields.io/badge/Rust-1.85+-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/Rust-1.88+-orange.svg)](https://www.rust-lang.org)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org)
 [![PyO3](https://img.shields.io/badge/Binding-PyO3-red.svg)](https://github.com/PyO3/pyo3)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -31,6 +31,8 @@
   * **可选压缩**：PT 裸流 per-batch zstd frame（`Zstd-MDS`，保留 O(1) 随机寻址）——**默认开启**（真实语料 benchmark：151k 词表压缩到 42%，解压 629MB/s，随机访问 +103µs；`compression="none"` 关闭）；SFT 走 Arrow IPC 原生 zstd/lz4（显式开启）。
   * ⚠️ `batches_per_shard` 自动档位按**未压缩**字节算（PT+zstd 实际落盘约为其 42%），做磁盘容量规划时按 0.42 倍估算。
   * **预取滑窗节流**：`predownload` 参数限制在途预取 batch 数（默认 16），削平 IO 突刺并约束预取内存上限。
+  * **跨进程视频引用**：worker 可将视频条目交给主进程，接收端按 manifest 重新打开并校验。
+  * **HTTP 有界等待**：可配置连接与 body 读取超时，避免远端读取停滞导致训练无限挂起。
   * **置换表 Shuffle**：Rust 侧按 (seed, epoch) 生成 batch 级确定性置换表，`state_dict` 从 GB 级 buffer 缩到几十字节，天然跨进程可复现。
   * **弹性扩缩容**：`relaxed` 分区 + `num_canonical_nodes` 弹性锚点，全局样本序与集群拓扑无关，换节点数可续训。
   * **三维 World 拓扑**：node × rank × worker，`num_workers>0` 时每个 worker 自动拿到互斥 shard 子集（reader 按 fork 惰性重建）。
@@ -38,7 +40,7 @@
 
 ## 安装与编译
 
-需要 Rust 1.85+（`edition = "2024"`）、Python 3.8+ 与 `maturin`。
+需要 Rust 1.88+（`edition = "2024"`）、Python 3.8+ 与 `maturin`。
 `bbpe_rs`（分词器）是 crates.io 上的正式依赖，`cargo` 自动拉取，无需手动放置：
 
 ```bash

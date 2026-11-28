@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "megadata"
-version = "0.2.0"        # 唯一版本来源（Cargo.toml 的 package.version 与之保持一致）
+version = "0.3.0"        # 唯一版本来源（Cargo.toml 的 package.version 与之保持一致）
 description = "The Ultimate LLM Data Pipeline Engine"
 readme = "README.md"
 license = "MIT"

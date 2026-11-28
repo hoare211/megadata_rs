@@ -231,15 +231,20 @@ impl StreamMixer {
 
     /// 导出 O(1) 恢复快照（与 Python MixBatchStream.state_dict 配合）
     ///
-    /// **C22/G3**：耗尽子流的游标归一化为 `(epoch+1, 0)`（"下一产出位置"口径）——
-    /// 若写 `(e, L_e)`，恢复时会被 R2 的 `in_epoch >= epoch_total(epoch)` 直接拒绝。
+    /// **C22/G3 + R04**：耗尽子流的游标归一化为 `(epoch+1, 0)`（"下一产出位置"口径）。
+    /// 判据必须用**消费侧**状态：`at_eof()` 已包含"生产者 EOF 且队列为空"（R04）；
+    /// 另外，已交付游标达到本轮轮长时也必须归一化——预取线程可能还没来得及置
+    /// EOF，此时写 `(e, L_e)` 会在恢复时被 R2 的 `in_epoch >= epoch_total(epoch)`
+    /// 直接拒绝。
     pub fn state_dict(&self) -> MixerState {
         let cursors = (0..self.streams.len())
             .map(|i| {
-                if self.streams[i].at_eof() {
-                    (self.sub_stream_cursors[i].0 + 1, 0)
+                let (epoch, in_epoch) = self.sub_stream_cursors[i];
+                let total = self.streams[i].epoch_total_batches(epoch);
+                if self.streams[i].at_eof() || (total > 0 && in_epoch >= total) {
+                    (epoch + 1, 0)
                 } else {
-                    self.sub_stream_cursors[i]
+                    (epoch, in_epoch)
                 }
             })
             .collect();
