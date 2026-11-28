@@ -30,6 +30,9 @@ benchmark tables) see the Chinese full guide [`使用指南.md`](使用指南.md
 
 `bbpe_rs` is a crates.io dependency and is pulled by `cargo` automatically.
 
+Install the published distribution from PyPI with `uv pip install megadata-rs`.
+The import name remains `megadata`. The commands below show a source build.
+
 ```bash
 # 1) virtualenv
 uv venv --python 3.12 .venv && source .venv/bin/activate

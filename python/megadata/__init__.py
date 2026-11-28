@@ -37,7 +37,8 @@ try:
     from importlib.metadata import version as _pkg_version
 
     try:
-        __version__ = _pkg_version("megadata")
+        # PyPI 分发名为 megadata-rs，Python 导入名仍为 megadata。
+        __version__ = _pkg_version("megadata-rs")
     except _PkgNotFound:
         __version__ = "0.3.0"
 except ImportError:  # pragma: no cover - 极老 Python 兜底

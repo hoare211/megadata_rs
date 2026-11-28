@@ -92,7 +92,15 @@ disk I/O congestion — and moves samples from raw corpora to GPU tensors with
 
 ## Installation
 
-Requires Rust 1.88+ (`edition = "2024"`), Python 3.8+ and `maturin`.
+Install the published wheel from PyPI:
+
+```bash
+pip install megadata-rs
+```
+
+The distribution name is `megadata-rs`; the Python import name remains `megadata`.
+
+To build from source, Rust 1.88+ (`edition = "2024"`), Python 3.8+ and `maturin` are required.
 `bbpe_rs` (the tokenizer) is a regular crates.io dependency and is fetched
 automatically — nothing to place by hand:
 

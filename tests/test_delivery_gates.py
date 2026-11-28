@@ -49,6 +49,40 @@ def test_binary_provenance_rejects_old_same_version_wheel():
     assert verify.validate_build_info(build, "")
 
 
+def test_release_reads_distribution_name_from_pyproject(tmp_path):
+    verify = load_tool("verify_release")
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text('[project]\nname = "megadata-rs"\nversion = "0.3.0"\n')
+    assert verify._toml_project_name(str(pyproject)) == "megadata-rs"
+
+
+def test_package_version_reads_distribution_name(monkeypatch):
+    import runpy
+    from importlib import metadata
+    from types import ModuleType
+
+    package = ModuleType("megadata")
+    package.__path__ = []
+    types = ModuleType("megadata._types")
+    types.PTBatch = type("PTBatch", (), {})
+    types.SFTBatch = type("SFTBatch", (), {})
+    monkeypatch.setitem(sys.modules, "megadata", package)
+    monkeypatch.setitem(sys.modules, "megadata._types", types)
+
+    requested = []
+
+    def version(name):
+        requested.append(name)
+        if name == "megadata-rs":
+            return "0.3.0"
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(metadata, "version", version)
+    namespace = runpy.run_path(str(ROOT / "python" / "megadata" / "__init__.py"))
+    assert requested == ["megadata-rs"]
+    assert namespace["__version__"] == "0.3.0"
+
+
 @pytest.mark.parametrize("source,expected_rc", [
     ("a" * 40, 0),
     ("c" * 40, 1),

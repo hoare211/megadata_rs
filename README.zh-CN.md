@@ -40,7 +40,15 @@
 
 ## 安装与编译
 
-需要 Rust 1.88+（`edition = "2024"`）、Python 3.8+ 与 `maturin`。
+从 PyPI 安装发布版：
+
+```bash
+pip install megadata-rs
+```
+
+PyPI 分发名为 `megadata-rs`，Python 导入名仍为 `megadata`。
+
+从源码构建需要 Rust 1.88+（`edition = "2024"`）、Python 3.8+ 与 `maturin`。
 `bbpe_rs`（分词器）是 crates.io 上的正式依赖，`cargo` 自动拉取，无需手动放置：
 
 ```bash

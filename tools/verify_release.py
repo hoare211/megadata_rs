@@ -34,6 +34,16 @@ def _toml_version(path: str, key: str = "version") -> str:
     return m.group(1) if m else ""
 
 
+def _toml_project_name(path: str) -> str:
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    project = re.search(r"^\[project\]\s*$(.*?)(?=^\[|\Z)", text, re.MULTILINE | re.DOTALL)
+    if not project:
+        return ""
+    match = re.search(r'^\s*name\s*=\s*"([^"]+)"', project.group(1), re.MULTILINE)
+    return match.group(1) if match else ""
+
+
 def _git_head(root=None) -> str:
     try:
         out = subprocess.run(["git", "-C", root or ROOT, "rev-parse", "HEAD"],
@@ -86,11 +96,16 @@ def main() -> int:
     info = {}
 
     cargo = _toml_version(os.path.join(ROOT, "Cargo.toml"))
-    pyproject = _toml_version(os.path.join(ROOT, "pyproject.toml"))
+    pyproject_path = os.path.join(ROOT, "pyproject.toml")
+    pyproject = _toml_version(pyproject_path)
+    distribution = _toml_project_name(pyproject_path)
     info["cargo_version"] = cargo
     info["pyproject_version"] = pyproject
+    info["distribution"] = distribution
     if not cargo or not pyproject or cargo != pyproject:
         errors.append(f"版本不一致：Cargo.toml={cargo!r} pyproject.toml={pyproject!r}")
+    if not distribution:
+        errors.append("pyproject.toml 缺少 [project].name")
 
     try:
         import megadata
@@ -101,9 +116,9 @@ def main() -> int:
         info["build_info"] = getattr(rust_ext, "__build_info__", None)
         errors.extend(validate_build_info(info["build_info"], args.expected_commit))
         try:
-            info["dist_version"] = metadata.version("megadata")
+            info["dist_version"] = metadata.version(distribution)
         except metadata.PackageNotFoundError:
-            errors.append("已安装发行版元数据缺失（megadata 未通过 pip/maturin 安装？）")
+            errors.append(f"已安装发行版元数据缺失（{distribution} 未通过 pip/maturin 安装？）")
     except Exception as e:  # noqa: BLE001 - 发布检查需要报告而非堆栈
         errors.append(f"导入 megadata 失败：{e}")
         info["extension"] = ""
