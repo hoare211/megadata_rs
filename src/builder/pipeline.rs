@@ -1760,14 +1760,14 @@ fn bbpe_tokenizer_fingerprint(
         .unwrap_or_else(|_| "unknown".to_string());
     let short: String = digest.chars().take(16).collect();
     let version = tokenizer
-        .state
+        .state()
         .format_version
         .map(|v| v.to_string())
         .unwrap_or_else(|| "legacy".to_string());
     TokenizerFingerprint {
         backend: "bbpe".to_string(),
         identity: Some(format!("{short}@v{version}")),
-        vocab_size: Some(tokenizer.state.vocab.len() as u32),
+        vocab_size: Some(tokenizer.state().vocab.len() as u32),
     }
 }
 

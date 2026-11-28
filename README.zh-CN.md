@@ -51,7 +51,7 @@ maturin develop --release
 想用 `bbpe_tokenizer` 训练/导出自己的分词器时：
 
 ```bash
-pip install "git+https://github.com/hoare211/bbpe_rs@v0.1.0"
+pip install "git+https://github.com/hoare211/bbpe_rs@v0.5.0"
 ```
 
 ## 极速上手

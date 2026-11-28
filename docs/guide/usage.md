@@ -35,7 +35,7 @@ benchmark tables) see the Chinese full guide [`使用指南.md`](使用指南.md
 uv venv --python 3.12 .venv && source .venv/bin/activate
 
 # 2) optional: the tokenizer trainer/exporter (only needed to train/export vocab)
-uv pip install "git+https://github.com/hoare211/bbpe_rs@v0.1.0"
+uv pip install "git+https://github.com/hoare211/bbpe_rs@v0.5.0"
 
 # 3) build the extension
 uv pip install maturin "torch>=2.0" "pyarrow>=14"

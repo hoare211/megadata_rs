@@ -104,7 +104,7 @@ maturin develop --release
 To train or export your own tokenizer with `bbpe_tokenizer`:
 
 ```bash
-pip install "git+https://github.com/hoare211/bbpe_rs@v0.1.0"
+pip install "git+https://github.com/hoare211/bbpe_rs@v0.5.0"
 ```
 
 ## Quick Start

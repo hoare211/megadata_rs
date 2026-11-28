@@ -293,7 +293,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let vocab_size = tokenizer.state.vocab.len();
+    let vocab_size = tokenizer.state().vocab.len();
     println!("[load] vocab size: {vocab_size}");
 
     let (corpus, corpus_bytes) = build_corpus(&args.input, args.bytes);
